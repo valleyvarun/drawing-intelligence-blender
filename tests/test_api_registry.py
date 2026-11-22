@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import unittest
 from importlib.machinery import ModuleSpec
@@ -118,6 +119,39 @@ class RegistryTests(unittest.TestCase):
             self.registry.call("look", {"name": "Cube", "size": 2})
         with self.assertRaisesRegex(error, "Unknown tool 'missing'"):
             self.registry.call("missing", {})
+
+    def test_results_keep_positions_and_paths_on_one_line(self) -> None:
+        value: JsonObject = {
+            "name": "Café stroke",
+            "location": [0.0, 1.5, 2],
+            "points": [[0, 0, 0], [1, 0, 0.5]],
+            "lines": [[[0, 0, 0], [1, 0, 0]], [[0, 1, 0], [1, 1, 0]]],
+            "groups": [{"name": "A", "visible": True}],
+            "names": ["a", "b"],
+            "empty": [],
+            "nothing": {},
+            "flag": None,
+        }
+        written: str = self.registry.to_json(value)
+        self.assertEqual(json.loads(written), value)
+        self.assertIn('  "location": [0.0, 1.5, 2],\n', written)
+        self.assertIn('  "points": [[0, 0, 0], [1, 0, 0.5]],\n', written)
+        # Deeper nesting, text, and objects are laid out one item per line.
+        self.assertIn('  "lines": [\n    [[0, 0, 0], [1, 0, 0]],\n    [[0, 1, 0], [1, 1, 0]]\n  ],\n', written)
+        self.assertIn('  "names": [\n    "a",\n    "b"\n  ],\n', written)
+        self.assertIn('  "groups": [\n    {\n      "name": "A",\n      "visible": true\n    }\n  ],\n', written)
+        self.assertIn('"name": "Café stroke"', written)
+        self.assertIn('"empty": []', written)
+        self.assertIn('"nothing": {}', written)
+        # Tuples are lists, booleans are not numbers, and other values are written as text.
+        self.assertEqual(self.registry.to_json((1, 2.5)), "[1, 2.5]")
+        self.assertEqual(self.registry.to_json([True, 1]), "[\n  true,\n  1\n]")
+        self.assertEqual(json.loads(self.registry.to_json({1: Path("a")})), {"1": "a"})
+        self.assertEqual(self.registry.to_json("text"), '"text"')
+        loop: list[object] = ["again"]
+        loop.append(loop)
+        with self.assertRaisesRegex(ValueError, "Circular reference"):
+            self.registry.to_json(loop)
 
     def test_unsupported_parameter_types_fail_at_registration(self) -> None:
         def odd(values: set[str]) -> None:

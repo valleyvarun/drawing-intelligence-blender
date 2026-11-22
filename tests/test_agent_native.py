@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import subprocess
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import IO, Any, cast
 
 from drawing_app import agent, api
-from drawing_app.agent import runner
+from drawing_app.agent import rhino_mcp, runner
 from drawing_app.agent.bridge import Bridge
 from drawing_app.agent.session import Launch
 from drawing_app.core.blender import bpy
@@ -112,6 +113,8 @@ def main() -> None:
         expected: set[str] = {
             "scene_info",
             "object_info",
+            "stroke_paths",
+            "rhino_sync_info",
             "viewport_screenshot",
             "draw_stroke",
             "add_primitive",
@@ -167,6 +170,51 @@ def main() -> None:
         assert grease.material_slots[stroke.material_index].material.get("drawing_pencil") == "Red"
         report["strokes_like_hand_drawn"] = True
 
+        # The same strokes read back as paths: dozens of samples come back as the corners they were drawn through.
+        read: JsonObject = api.stroke_paths([pipe_object.name])
+        path: JsonObject = cast(list[JsonObject], read["paths"])[0]
+        assert (path["object"], path["kind"], path["group"]) == (pipe_object.name, "pipe", "Default Drawing"), path
+        corners: list[list[float]] = cast(list[list[float]], path["points"])
+        assert len(corners) == 3 and close_to(corners[0], [0, 0, 0]) and close_to(corners[1], [1, 0, 0]), corners
+        assert close_to(corners[2], [1, 1, 0.5]) and path["closed"] is False and path["color"] == "#FF8000"
+        assert abs(float(str(path["radius"])) - 0.03) < 1e-6 and abs(float(str(path["length"])) - 2.118) < 2e-3, path
+        assert "stroke" not in path and list(read) == ["paths"]
+        ring: JsonObject = cast(list[JsonObject], api.stroke_paths([str(loop["name"])])["paths"])[0]
+        ring_points: list[list[float]] = cast(list[list[float]], ring["points"])
+        assert ring["closed"] is True and len(ring_points) == 5 and ring_points[0] == ring_points[4], ring
+        pencil: JsonObject = cast(list[JsonObject], api.stroke_paths([grease.name])["paths"])[0]
+        assert (pencil["object"], pencil["stroke"], pencil["kind"]) == (grease.name, 0, "grease"), pencil
+        assert close_to(cast(list[list[float]], pencil["points"])[2], [1, 1, 1]) and pencil["closed"] is False
+        assert abs(float(str(pencil["radius"])) - 0.01) < 1e-6 and str(pencil["color"]).startswith("#"), pencil
+        # Without names, every visible stroke: the pipe, the paint, the loop, and the Grease Pencil line.
+        everything: list[JsonObject] = cast(list[JsonObject], api.stroke_paths()["paths"])
+        assert sorted(str(entry["kind"]) for entry in everything) == ["grease", "paint", "pipe", "pipe"], everything
+        paint_object.hide_set(True)
+        assert len(cast(list[JsonObject], api.stroke_paths()["paths"])) == 3
+        assert (
+            len(cast(list[JsonObject], api.stroke_paths([paint_object.name])["paths"])) == 1
+        ), "named strokes are read"
+        paint_object.hide_set(False)
+        coarse: list[JsonObject] = cast(list[JsonObject], api.stroke_paths(max_points=2)["paths"])
+        assert all(len(cast(list[object], entry["points"])) == 2 for entry in coarse)
+        # A wobble narrower than the line itself is the hand, not the shape; a tolerance asks for it anyway.
+        wavy: list[list[float]] = [[step * 0.05, 0.004 * math.sin(step), 3.0] for step in range(41)]
+        wobble: str = str(api.draw_stroke(wavy, kind="pipe", radius=0.03)["name"])
+        straight: list[list[float]] = cast(
+            list[list[float]], cast(list[JsonObject], api.stroke_paths([wobble])["paths"])[0]["points"]
+        )
+        assert len(straight) == 2 and close_to(straight[1], wavy[40], 5e-3), straight
+        exact: list[list[float]] = cast(
+            list[list[float]],
+            cast(list[JsonObject], api.stroke_paths([wobble], tolerance=0.0005)["paths"])[0]["points"],
+        )
+        assert 8 < len(exact) <= 64, len(exact)
+        api.delete_objects([wobble])
+        expect_error("max_points must be between", api.stroke_paths, max_points=1)
+        expect_error("tolerance must not be negative", api.stroke_paths, tolerance=-1.0)
+        expect_error("No object named", api.stroke_paths, ["Ghost"])
+        report["strokes_read_back_as_paths"] = True
+
         expect_error("at least two points", api.draw_stroke, [[0, 0, 0]])
         expect_error("Colours are hex strings", api.draw_stroke, [[0, 0, 0], [1, 0, 0]], color="sparkly")
         expect_error("radius must be between", api.draw_stroke, [[0, 0, 0], [1, 0, 0]], radius=0)
@@ -186,6 +234,9 @@ def main() -> None:
         selected: JsonObject = api.select_objects([cube_object.name, "Nothing"])
         assert selected == {"selected": [cube_object.name], "skipped": ["Nothing"]}
         assert bpy.context.view_layer.objects.active == cube_object and cube_object.select_get()
+        # Objects that are not strokes are named, not read.
+        mixed: JsonObject = api.stroke_paths([cube_object.name, pipe_object.name])
+        assert mixed["not_strokes"] == [cube_object.name] and len(cast(list[JsonObject], mixed["paths"])) == 1
         cube_object.hide_select = True
         expect_error("is locked", api.transform_object, cube_object.name, location=[0, 0, 0])
         assert api.delete_objects([cube_object.name])["locked"] == [cube_object.name]
@@ -281,24 +332,64 @@ def main() -> None:
         launched: Bridge = Bridge(runner.handle, None)
         launched.start()
         setattr(agent, "_BRIDGE", launched)
+        # A stand-in for McNeel's router, so the result does not depend on what this computer has installed.
+        router: Path = CONFIG.parent / "fake-rhino-mcp-router.exe"
+        router.write_bytes(b"")
+        chosen: str | None = os.environ.get(rhino_mcp.OVERRIDE)
         try:
+            os.environ[rhino_mcp.OVERRIDE] = str(router)
             launch: Launch = agent._launch()
+            os.environ[rhino_mcp.OVERRIDE] = "off"
+            plain: Launch = agent._launch()
         finally:
+            if chosen is None:
+                os.environ.pop(rhino_mcp.OVERRIDE, None)
+            else:
+                os.environ[rhino_mcp.OVERRIDE] = chosen
             setattr(agent, "_BRIDGE", None)
             launched.stop()
             get_state().agent_cli = previous
             get_state().agent_model = get_state().agent_mode = get_state().agent_effort = ""
             fake.unlink()
+            router.unlink()
         assert (launch.model, launch.permission_mode, launch.effort) == ("sonnet", "plan", "high")
         assert launch.command[-1] == str(fake) and Path(launch.command[0]).name.lower().startswith("python")
-        server: JsonObject = cast(JsonObject, cast(JsonObject, launch.mcp_config["mcpServers"])["blender"])
+        servers: JsonObject = cast(JsonObject, launch.mcp_config["mcpServers"])
+        server: JsonObject = cast(JsonObject, servers["blender"])
         assert server["args"] == ["-I", str(agent.SERVER_SCRIPT)] and Path(str(server["command"])).is_file()
         assert cast(JsonObject, server["env"])["DRAWING_BRIDGE_TOKEN"] == launched.token
         assert "mcp__blender__draw_stroke" in launch.allowed_tools
+        assert "mcp__blender__stroke_paths" in launch.allowed_tools
+        assert "mcp__blender__rhino_sync_info" in launch.allowed_tools
         assert "mcp__blender__execute_python" not in launch.allowed_tools
         assert launch.cwd == str(CONFIG.parent / "agent") and "blender" in launch.system_prompt
         assert str(agent.SERVER_SCRIPT) in agent.mcp_command()
         report["chat_launches_claude_with_blender_tools"] = True
+
+        # With McNeel's Rhino MCP installed, Claude Code starts its router too: looking is allowed, changing Rhino asks.
+        assert list(servers) == ["blender", "rhino"]
+        # The router runs behind the app's own server, which aims its calls at the Rhino that syncs.
+        rhino_server: JsonObject = cast(JsonObject, servers["rhino"])
+        assert rhino_server["command"] == server["command"] and rhino_server["env"] == server["env"]
+        assert rhino_server["args"] == ["-I", str(agent.RHINO_SERVER_SCRIPT), str(router)], rhino_server["args"]
+        assert agent.RHINO_SERVER_SCRIPT.is_file()
+        assert "mcp__rhino__list_slots" in launch.allowed_tools
+        assert "mcp__rhino__get_viewport_image" in launch.allowed_tools
+        assert not {"mcp__rhino__run_python", "mcp__rhino__run_command"} & set(launch.allowed_tools)
+        assert launch.disallowed_tools[:2] == ["AskUserQuestion", "mcp__rhino__ask_user"], launch.disallowed_tools
+        assert "rhino_sync_info" in launch.system_prompt and "__rhino_doc__" in launch.system_prompt
+        # Without it the chat has the app's own tools, and Claude knows what to tell the user.
+        assert list(cast(JsonObject, plain.mcp_config["mcpServers"])) == ["blender"]
+        assert not any("mcp__rhino__" in name for name in plain.allowed_tools + plain.disallowed_tools)
+        assert "Rhino-MCP-Platform" in plain.system_prompt and "rhino_sync_info" not in plain.system_prompt
+        report["chat_launches_claude_with_rhino_mcp"] = True
+
+        # Nothing is syncing in this drawing.
+        idle: JsonObject = api.rhino_sync_info()
+        assert (idle["live"], idle["objects"], idle["group"]) == (False, 0, "Rhino"), idle
+        assert "DrawingIntelligenceSync" in str(idle["start"]) and "document" not in idle
+        assert "rhino_sync" not in api.scene_info()
+        report["rhino_sync_reported"] = True
         report["passed"] = True
     finally:
         (checks / "agent-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

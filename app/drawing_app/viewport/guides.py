@@ -210,6 +210,13 @@ def configure_viewport(area: Any) -> None:
     area.tag_redraw()
 
 
+def _wire_overlay(item: Any) -> bool:
+    """Whether a mesh shows its face edges: not strokes, previews, helpers, or Rhino's triangulated meshes."""
+    return not bool(
+        item.get("drawing_stroke") or item.get("drawing_preview") or item.get("drawing_helper") or item.get("rhino_id")
+    )
+
+
 def _update_mesh_outlines(scene: Any, depsgraph: Any) -> None:
     """Native wire overlays apply to geometry, excluding drawing strokes and guides."""
     update: Any
@@ -219,9 +226,7 @@ def _update_mesh_outlines(scene: Any, depsgraph: Any) -> None:
         item: Any = update.id
         if isinstance(item, bpy.types.Object) and item.type == "MESH":
             # wires on ordinary meshes; off for strokes, previews, and helpers
-            enabled: bool = not bool(
-                item.get("drawing_stroke") or item.get("drawing_preview") or item.get("drawing_helper")
-            )
+            enabled: bool = _wire_overlay(item)
             # write only on change, so this handler does not trigger another update
             if item.show_wire != enabled:
                 item.show_wire = enabled
@@ -682,9 +687,7 @@ def install_guides() -> None:
     item: Any
     for item in bpy.context.scene.objects:
         if item.type == "MESH":
-            enabled: bool = not bool(
-                item.get("drawing_stroke") or item.get("drawing_preview") or item.get("drawing_helper")
-            )
+            enabled: bool = _wire_overlay(item)
             item.show_wire = enabled
             item.show_all_edges = enabled
 

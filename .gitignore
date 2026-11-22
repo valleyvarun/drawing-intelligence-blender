@@ -10,4 +10,5 @@ node_modules/
 .ruff_cache/
 .pytest_cache/
 /Drawing Intelligence.exe
+/rhino/dist/
 /vendor/blender/

@@ -97,7 +97,7 @@ def find_object(name: str) -> Any:
 
 
 def kind(obj: Any) -> str:
-    """What an object is in the app: a stroke kind, a drawing plane, or a Blender object type."""
+    """What an object is in the app: a stroke kind, a drawing plane, a synced Rhino object, or a Blender type."""
     drawing: object = obj.get("drawing_kind")
     if obj.type == "GREASEPENCIL":
         return "grease"
@@ -105,6 +105,9 @@ def kind(obj: Any) -> str:
         return drawing
     if obj.get("drawing_plane"):
         return "drawing_plane"
+    # Tagged by the live sync (rhino/scene.py's RHINO_ID).
+    if obj.get("rhino_id"):
+        return "rhino"
     return str(obj.type).lower()
 
 

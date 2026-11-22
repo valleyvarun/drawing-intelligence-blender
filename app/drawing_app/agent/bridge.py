@@ -31,11 +31,36 @@ REQUEST_TIMEOUT: float = 900.0
 Handler = Callable[[str, JsonObject], JsonObject]
 
 
+class Pending(Exception):
+    """Raised by a handler with nothing to report yet: the request is asked again on the next pump.
+
+    A client that sends such a request waits for its reply until the application has news for it.
+    """
+
+
+@dataclass(frozen=True)
+class Caller:
+    """The local connection a request arrived on: the client's port and the bridge's."""
+
+    port: int
+    bridge_port: int
+
+
 @dataclass
 class Request:
     method: str
     params: JsonObject
     result: Future[JsonObject]
+    caller: Caller | None = None
+
+
+# Whose request pump() is running, for handlers that need to know who asked.
+_CALLER: Caller | None = None
+
+
+def caller() -> Caller | None:
+    """The connection of the request being handled; None outside a handler or for a request made in-process."""
+    return _CALLER
 
 
 class Bridge:
@@ -94,21 +119,33 @@ class Bridge:
             pending.result.set_exception(RuntimeError("Drawing Intelligence is closing"))
 
     def pump(self, budget: int = 4) -> int:
-        """Run queued requests on this thread; returns how many ran."""
+        """Run queued requests on this thread; returns how many were answered."""
+        global _CALLER
         handled: int = 0
+        waiting: list[Request] = []
         while handled < budget:
             try:
                 request: Request = self._requests.get_nowait()
             except queue.Empty:
                 break
-            handled += 1
             if request.result.cancelled():
+                handled += 1
                 continue
+            _CALLER = request.caller
             try:
                 request.result.set_result(self._handler(request.method, request.params))
+            except Pending:
+                # Not an answer: it costs no budget and causes no redraw.
+                waiting.append(request)
+                continue
             # Every failure, including bugs in a tool, becomes an error reply.
             except Exception as error:
                 request.result.set_exception(error)
+            finally:
+                _CALLER = None
+            handled += 1
+        for request in waiting:
+            self._requests.put(request)
         return handled
 
     def _accept(self, server: socket.socket) -> None:
@@ -122,6 +159,11 @@ class Bridge:
 
     def _serve(self, connection: socket.socket) -> None:
         stream: io.BufferedRWPair = connection.makefile("rwb")
+        source: Caller | None = None
+        try:
+            source = Caller(int(connection.getpeername()[1]), self.port)
+        except (OSError, IndexError, TypeError, ValueError):
+            pass
         try:
             raw: bytes
             for raw in stream:
@@ -132,7 +174,9 @@ class Bridge:
                 if not secrets.compare_digest(text(message.get("token")), self.token):
                     self._send(stream, {"id": message.get("id"), "error": {"message": "Invalid bridge token"}})
                     break
-                request: Request = Request(text(message.get("method")), mapping(message.get("params")), Future())
+                request: Request = Request(
+                    text(message.get("method")), mapping(message.get("params")), Future(), source
+                )
                 self._requests.put(request)
                 reply: JsonObject
                 try:

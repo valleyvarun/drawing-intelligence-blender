@@ -266,6 +266,26 @@ def tool_label(name: str) -> tuple[str, str]:
     return name, ""
 
 
+def tool_code(name: str, tool_input: JsonObject) -> str:
+    """The source a tool call runs: Python in the app, or a Python or C# script in Rhino; empty for other tools."""
+    label: str = tool_label(name)[0]
+    if label == "execute_python":
+        return text(tool_input.get("code"))
+    if label in ("run_python", "run_csharp"):
+        return text(tool_input.get("script"))
+    return ""
+
+
+def _first_line(source: str) -> str:
+    """A script's first line that says something, without its comment mark."""
+    line: str
+    for line in source.splitlines():
+        stripped: str = line.strip().lstrip("#/").strip()
+        if stripped:
+            return stripped
+    return ""
+
+
 def tool_summary(name: str, tool_input: JsonObject, limit: int = 80) -> str:
     """One line describing what a tool call does, from its most telling input."""
     label: str = tool_label(name)[0]
@@ -275,8 +295,8 @@ def tool_summary(name: str, tool_input: JsonObject, limit: int = 80) -> str:
         if isinstance(tool_input.get(key), str):
             value = text(tool_input.get(key))
             break
-    if not value and label == "execute_python":
-        value = text(tool_input.get("code")).strip().split("\n", 1)[0]
+    if not value:
+        value = _first_line(tool_code(name, tool_input))
     if not value and label == "draw_stroke":
         value = f"{text(tool_input.get('kind')) or 'pipe'} · {len(items(tool_input.get('points')))} points"
     if not value and tool_input:

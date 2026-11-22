@@ -444,6 +444,8 @@ def _agent_command(payload: tuple[object, ...]) -> None:
         agent.session().detach(argument)
     elif command == "web" and isinstance(argument, bool):
         agent.set_web(argument)
+    elif command == "rhino":
+        agent.rhino_notice()
 
 
 def _sketch_command(payload: object) -> None:

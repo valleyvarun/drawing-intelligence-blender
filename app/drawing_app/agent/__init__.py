@@ -4,11 +4,17 @@
                                                                                    │ local TCP + token
     api/ (scripting tools) ◄── runner.py ◄── Bridge (bridge.py, main-thread pump) ◄┘
 
+                           Claude Code CLI ── stdio MCP ── rhino_server.py ── rhino-mcp-router.exe ── Rhino
+
 The chat runs Claude Code headless, as the VS Code extension does, with the user's own sign-in and settings, and
 shows its stream in the side panel; the panel's menus switch model, effort, and permission mode live. Claude reaches the app
 through the `blender` MCP server, whose tools are the scripting API in `drawing_app.api`. Agents
 started outside the app (for example Claude Code in an editor) can use the same server: it finds the
 running app through a discovery file in the configuration folder (Windows > Copy Claude Code MCP Command).
+
+Where McNeel's Rhino MCP is installed (rhino_mcp.py finds it), the chat also gets it as the `rhino` server, so
+Claude can read a sketch here and build from it in Rhino. rhino_server.py passes the router's messages through
+and aims tool calls at the Rhino whose model is live-synced into the drawing.
 """
 
 from __future__ import annotations
@@ -18,7 +24,7 @@ from pathlib import Path
 
 from ..core.blender import bpy
 from ..core.state import CONFIG, AppState, get_state, save_preferences
-from . import cli, runner
+from . import cli, rhino_mcp, runner
 from .attachments import AttachmentError
 from .bridge import DISCOVERY_FILE, Bridge
 from .context import ContextKind, attach_context, attach_file
@@ -28,13 +34,16 @@ from .transcript import JsonObject
 # MCP server name: Claude sees its tools as mcp__blender__<tool>.
 SERVER: str = "blender"
 SERVER_SCRIPT: Path = Path(__file__).with_name("mcp_server.py")
+# Starts McNeel's Rhino MCP router and aims its tool calls at the Rhino that syncs with the drawing.
+RHINO_SERVER_SCRIPT: Path = Path(__file__).with_name("rhino_server.py")
 # Claude Code's web tools, switched on and off together by "Browse the web".
 WEB_TOOLS: tuple[str, ...] = ("WebSearch", "WebFetch")
 SYSTEM_PROMPT: str = """You are running inside Drawing Intelligence, a 3D sketching app built on Blender 5.2. \
 The user chats with you from a narrow panel beside the 3D viewport, so keep replies short.
 
 Use the `blender` MCP tools to see and change the drawing. Lengths are metres and Z is up.
-- scene_info and object_info describe the drawing; viewport_screenshot shows it. Check visual work with a screenshot.
+- scene_info and object_info describe the drawing, and stroke_paths gives drawn strokes as 3D points; \
+viewport_screenshot shows it. Check visual work with a screenshot.
 - draw_stroke draws pipe, paint, or Grease Pencil strokes through 3D points into the active drawing group. \
 This is a drawing app, so build things from strokes unless asked otherwise.
 - add_primitive, transform_object, select_objects, and delete_objects edit objects; set_tool, set_color, set_brush, \
@@ -76,17 +85,11 @@ def _launch() -> Launch:
     if command is None:
         raise LaunchError(cli.INSTALL_HINT)
     servers: JsonObject = {}
+    # How this app's MCP servers reach its bridge.
+    reach: dict[str, str] = {"DRAWING_APP_CONFIG": str(CONFIG)}
     if _BRIDGE is not None and _BRIDGE.running:
-        servers[SERVER] = {
-            "type": "stdio",
-            "command": python(),
-            "args": ["-I", str(SERVER_SCRIPT)],
-            "env": {
-                "DRAWING_BRIDGE_PORT": str(_BRIDGE.port),
-                "DRAWING_BRIDGE_TOKEN": _BRIDGE.token,
-                "DRAWING_APP_CONFIG": str(CONFIG),
-            },
-        }
+        reach.update({"DRAWING_BRIDGE_PORT": str(_BRIDGE.port), "DRAWING_BRIDGE_TOKEN": _BRIDGE.token})
+        servers[SERVER] = {"type": "stdio", "command": python(), "args": ["-I", str(SERVER_SCRIPT)], "env": reach}
     allowed: list[str] = []
     entry: api.Tool
     for entry in api.tools():
@@ -94,6 +97,17 @@ def _launch() -> Launch:
             allowed.append(f"mcp__{SERVER}__{entry.name}")
     # Questions are asked in plain chat; the panel has no multiple-choice form.
     disallowed: list[str] = ["AskUserQuestion"]
+    # McNeel's Rhino MCP, where it is installed: looking needs no approval, changing Rhino asks first.
+    router: list[str] | None = rhino_mcp.find()
+    if router is not None:
+        servers[rhino_mcp.SERVER] = {
+            "type": "stdio",
+            "command": python(),
+            "args": ["-I", str(RHINO_SERVER_SCRIPT), *router],
+            "env": dict(reach),
+        }
+        allowed.extend(rhino_mcp.allowed_tools())
+        disallowed.extend(rhino_mcp.hidden_tools())
     # "Browse the web" lets Claude search and read pages without asking; off, it has no web tools.
     (allowed if get_state().agent_web else disallowed).extend(WEB_TOOLS)
     return Launch(
@@ -102,7 +116,7 @@ def _launch() -> Launch:
         mcp_config={"mcpServers": servers} if servers else {},
         allowed_tools=allowed,
         disallowed_tools=disallowed,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=SYSTEM_PROMPT + "\n\n" + (rhino_mcp.PROMPT if router is not None else rhino_mcp.MISSING_PROMPT),
         model=get_state().agent_model,
         permission_mode=get_state().agent_mode,
         effort=get_state().agent_effort,
@@ -178,6 +192,31 @@ def set_web(enabled: bool) -> None:
     )
     # Claude Code reads which tools it may use when it starts.
     chat.relaunch()
+
+
+def rhino_notice() -> None:
+    """Say in the chat whether Claude can reach Rhino, and what to do when it cannot."""
+    chat: ChatSession = session()
+    state: str = chat.servers.get(rhino_mcp.SERVER, "")
+    if state == "connected":
+        chat.transcript.add_notice(
+            "Rhino MCP is connected. Claude works in the Rhino that syncs with this drawing; that Rhino needs its "
+            "MCP server running (the MCPStart command in Rhino). Scripts and commands that change Rhino ask "
+            "before they run."
+        )
+    elif state == "pending":
+        chat.transcript.add_notice("Rhino MCP is still connecting.")
+    elif state:
+        chat.transcript.add_notice(
+            f"Rhino MCP could not start ({state}). Check the {rhino_mcp.PACKAGE} package in Rhino's "
+            "PackageManager, then start a new chat.",
+            error=True,
+        )
+    else:
+        chat.transcript.add_notice(
+            f"Rhino MCP is not installed. In Rhino, run PackageManager and install {rhino_mcp.PACKAGE}, "
+            "then start a new chat here."
+        )
 
 
 def attach_files(paths: Sequence[str]) -> None:

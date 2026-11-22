@@ -43,6 +43,7 @@ class DRAWING_OT_new_project(bpy.types.Operator):
         return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context: Any) -> set[str]:
+        from ..rhino import scene as rhino_scene
         from ..tools.layers import ensure_scene
         from .controller import set_tool
 
@@ -69,6 +70,8 @@ class DRAWING_OT_new_project(bpy.types.Operator):
         persist_scene()
         if not bpy.app.background:
             bpy.ops.ed.undo_push(message="New drawing")
+        # A running Rhino sync sends its model again, into the new drawing.
+        rhino_scene.scene_replaced()
         return {"FINISHED"}
 
 

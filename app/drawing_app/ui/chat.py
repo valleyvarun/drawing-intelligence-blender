@@ -22,6 +22,7 @@ from ..agent.transcript import (
     Notice,
     ToolCall,
     UserMessage,
+    tool_code,
     tool_label,
     tool_summary,
 )
@@ -68,6 +69,14 @@ FALLBACK_MODELS: tuple[ModelChoice, ...] = (
 )
 # What each attachment is, shown on its chip.
 KINDS: dict[str, str] = {"image": "Image", "document": "PDF", "text": "Text", "file": "File"}
+# MCP servers named before their tools, so it is clear where a call acts.
+SERVERS: dict[str, str] = {"blender": "Blender", "rhino": "Rhino"}
+# The … menu's line for McNeel's Rhino MCP, by the state Claude Code reports; "" when it is not set up.
+RHINO: dict[str, str] = {
+    "connected": "Rhino MCP: connected",
+    "pending": "Rhino MCP: connecting…",
+    "": "Rhino MCP: not installed",
+}
 STATUS: dict[Status, tuple[str, paint.Color]] = {
     "idle": ("Ready", paint.MUTED),
     "starting": ("Starting…", BLUE),
@@ -136,13 +145,22 @@ def _status_line(entry: ToolCall) -> tuple[paint.Color, str]:
     return paint.MUTED, " (stopped)"
 
 
+def _title(name: str) -> str:
+    """A tool's name with the application it acts in: "Rhino · run_python"."""
+    label: str
+    server: str
+    label, server = tool_label(name)
+    return (SERVERS[server] + " · " if server in SERVERS else "") + label
+
+
 def _detail(entry: Approval) -> str:
     """What an approval would do: the command, code, file, or input."""
     data: JsonObject = entry.input
     label: str = tool_label(entry.tool_name)[0]
+    source: str = tool_code(entry.tool_name, data)
     value: object
-    if label == "execute_python":
-        value = data.get("code")
+    if source:
+        value = source
     elif label == "ExitPlanMode":
         value = data.get("plan")
     elif label in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
@@ -266,13 +284,10 @@ class ChatPanel:
         return layout
 
     def _tool(self, layout: Layout, entry: ToolCall, width: float) -> None:
-        name: str
-        server: str
-        name, server = tool_label(entry.name)
         color: paint.Color
         suffix: str
         color, suffix = _status_line(entry)
-        title: str = ("Blender · " if server == "blender" else "") + name + suffix
+        title: str = _title(entry.name) + suffix
         summary: str = tool_summary(entry.name, entry.input)
         layout.pieces.append(Piece("dot", 5, 0, color=color))
         layout.pieces.append(Piece("text", 16, 0, text=title, color=paint.TEXT))
@@ -291,7 +306,8 @@ class ChatPanel:
                 self._code(layout, entry.result, width, DETAIL_LINES)
 
     def _approval(self, layout: Layout, entry: Approval, width: float) -> None:
-        name: str = tool_label(entry.tool_name)[0]
+        # Named with its application, so a script for Rhino is not taken for one that runs here.
+        name: str = _title(entry.tool_name)
         if entry.status != "pending":
             words: dict[str, str] = {"allowed": "Allowed", "denied": "Denied", "cancelled": "Skipped"}
             self._text(layout, f"{words.get(entry.status, 'Answered')} {name}", 0, width, paint.MUTED)
@@ -300,7 +316,7 @@ class ChatPanel:
         layout.height += 8
         title: str = "Approve this plan?" if name == "ExitPlanMode" else f"Allow {name}?"
         self._text(layout, title, 10, width - 20, AMBER)
-        if entry.description and entry.description != name:
+        if entry.description and entry.description not in (name, tool_label(entry.tool_name)[0]):
             self._text(layout, entry.description, 10, width - 20, paint.MUTED)
         layout.height += 4
         detail: Layout = Layout(0.0)
@@ -385,7 +401,7 @@ class ChatPanel:
 
     @staticmethod
     def _menu(session: ChatSession) -> list[MenuItem]:
-        """The … menu: who is signed in, signing in or out, and finding Claude Code."""
+        """The … menu: who is signed in, signing in or out, finding Claude Code, and whether Claude reaches Rhino."""
         account: Account = session.account
         entries: list[MenuItem] = []
         if account.email:
@@ -397,6 +413,10 @@ class ChatPanel:
             entries.append(("Sign in to Claude…", "agent", ("sign_in",)))
         entries.append(("Locate Claude Code…", "agent", ("locate",)))
         entries.append(("Copy MCP command for editors", "window", "mcp_command"))
+        if session.servers:
+            # Known once Claude Code has listed its MCP servers; clicking says more in the chat.
+            state: str = session.servers.get(agent.rhino_mcp.SERVER, "")
+            entries.append((RHINO.get(state, "Rhino MCP: could not start"), "agent", ("rhino",)))
         return entries
 
     @staticmethod

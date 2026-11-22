@@ -84,6 +84,14 @@ api.draw_stroke([(0, 0, 0), (1, 0, 0.5), (2, 1, 1)], kind="pipe", radius=0.03, c
 
 **Blender MCP for other agents.** The same tools are a Model Context Protocol server, `app/drawing_app/agent/mcp_server.py`. Windows > Copy Claude Code MCP Command copies a `claude mcp add` command; run it once in a terminal, and Claude Code in your editor can use the running app's tools (`mcp__blender__…`). The server only accepts local connections that present the app's per-session token.
 
+## Live sync from Rhino
+
+`rhino/` holds a plug-in for Rhino 7 and newer: a panel with the logo and one play/stop button. While it plays, the Rhino document is shown in the drawing and follows every change made in Rhino: surfaces, polysurfaces, extrusions, SubD and meshes as shaded meshes with their edges, curves as lines, points, and block instances, in a **Rhino** group with a sub-group per Rhino layer. Only what changed is sent, and only when it changes. If the application is not open, play opens it. Install it with `powershell -ExecutionPolicy Bypass -File .\rhino\install.ps1` while Rhino is closed, then run `DrawingIntelligence` in Rhino. Details, limits, and how it works: [`rhino/README.md`](rhino/README.md).
+
+The sync goes one way. Each change in Rhino is one undo step here; synced objects changed here are put back the next time Rhino sends them, and strokes drawn here are never touched.
+
+**Sketch here, build in Rhino.** With McNeel's Rhino MCP installed (the `Rhino-MCP-Platform` package, from Rhino's `PackageManager` command) and started in Rhino (the `MCPStart` command), the Claude Code chat is connected to Rhino as well. Sketch over the synced model, then ask Claude to build what you drew, for example *"Look at my sketch and build that roof in Rhino."* Claude reads your strokes as 3D lines, builds clean geometry in the Rhino that is syncing, and the result comes back here through the sync, where Claude checks it against the sketch. Looking at Rhino needs no approval; every script or command that changes Rhino shows an approval card first, named **Rhino · run_python** and the like. The chat's **…** menu shows **Rhino MCP: connected** once the connection is set up. More in [`rhino/README.md`](rhino/README.md#sketch-here-build-in-rhino).
+
 ## Package or build
 
 Create a portable application package using this folder's private engine:

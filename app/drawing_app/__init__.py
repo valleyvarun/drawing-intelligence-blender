@@ -247,6 +247,7 @@ def _history_post(_scene: Any) -> None:
 
 def register() -> None:
     global _REGISTERED
+    from . import rhino
     from .core import controller, project
 
     if _REGISTERED:
@@ -264,6 +265,7 @@ def register() -> None:
         bpy.context.preferences.experimental.use_asset_indexing = True
     project.register()
     controller.register()
+    rhino.register()
     _REGISTERED = True
     _install_agent()
     _prepare_scene()
@@ -286,7 +288,7 @@ def register() -> None:
 
 def unregister() -> None:
     global _REGISTERED
-    from . import agent
+    from . import agent, rhino
     from .core import controller, project
     from .ui import layout, overlay
     from .viewport import keymap, remove_guides
@@ -308,6 +310,7 @@ def unregister() -> None:
     bpy.app.handlers.redo_post.remove(_history_post)
     if hasattr(bpy.app.handlers, "exit_pre"):
         bpy.app.handlers.exit_pre.remove(_exit_pre)
+    rhino.unregister()
     controller.unregister()
     overlay.uninstall()
     remove_guides()

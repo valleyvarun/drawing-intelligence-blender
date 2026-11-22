@@ -1,8 +1,9 @@
 """A Claude Code conversation running as a headless CLI process, as the Claude Code VS Code extension runs it.
 
 The CLI speaks newline-delimited JSON on stdio (`--input-format/--output-format stream-json`). User
-messages and control requests go to stdin: initialize, interrupt, and the live settings the VS Code
-extension also uses (set_model, set_permission_mode, and apply_flag_settings for effort). Events,
+messages and control requests go to stdin: initialize, interrupt, mcp_status (which MCP servers it
+reached), and the live settings the VS Code extension also uses (set_model, set_permission_mode, and
+apply_flag_settings for effort). Events,
 permission requests (`can_use_tool`, enabled by `--permission-prompt-tool stdio`), control replies,
 and turn results come from stdout. The initialize reply carries the signed-in account and the models
 Claude Code offers. Sign-in itself is Claude Code's own (`claude auth login`), shared with the editor.
@@ -35,6 +36,10 @@ AccountItem: TypeAlias = tuple[Literal["status"], JsonObject] | tuple[Literal["s
 
 # The CLI gets this long to honour an interrupt before it is stopped.
 STOP_GRACE: float = 6.0
+# While an MCP server is still connecting, Claude Code is asked about its servers again this often,
+# at most this many times.
+SERVER_POLL: float = 1.5
+SERVER_POLLS: int = 40
 # Permission modes offered in the panel, as in the VS Code extension.
 MODES: tuple[tuple[str, str], ...] = (
     ("default", "Ask before edits"),
@@ -153,6 +158,12 @@ class ChatSession:
         self.attachments: list[Attachment] = []
         # Claude Code restarts with new launch settings once the current turn ends.
         self._relaunch: bool = False
+        # MCP servers as Claude Code reports them, by name: "connected", "pending", "failed", "needs-auth".
+        # Empty until it has answered (an older Claude Code never does).
+        self.servers: dict[str, str] = {}
+        # When to ask about the servers again, on the monotonic clock (0: not due), and how often that was done.
+        self._servers_due: float = 0.0
+        self._server_polls: int = 0
 
     @property
     def running(self) -> bool:
@@ -281,6 +292,8 @@ class ChatSession:
         self._turns = 0
         self._starting = False
         self._stop_requested = 0.0
+        self.servers = {}
+        self._servers_due = 0.0
         if process is None:
             return
         try:
@@ -363,6 +376,8 @@ class ChatSession:
                 break
             changed = True
             self._account_result(result)
+        if self._servers_due and time.monotonic() >= self._servers_due and self.running:
+            self._ask_servers()
         if self._stop_requested and time.monotonic() - self._stop_requested > STOP_GRACE and self.running:
             # The CLI ignored the interrupt; stop it and resume the conversation on the next message.
             self.close()
@@ -486,6 +501,7 @@ class ChatSession:
         self._queue = queue.Queue()
         self._errors.clear()
         self._starting = True
+        self._server_polls = 0
         threading.Thread(target=self._read, args=(process, self._queue), daemon=True, name="claude-stdout").start()
         threading.Thread(target=self._read_errors, args=(process,), daemon=True, name="claude-stderr").start()
         self._control({"subtype": "initialize", "hooks": None})
@@ -569,7 +585,9 @@ class ChatSession:
         """A reply to one of this session's control requests."""
         subtype: str = self._pending.pop(text(response.get("request_id")), "")
         if response.get("subtype") == "error":
-            self.transcript.add_notice("Claude Code: " + text(response.get("error")), error=True)
+            # An older Claude Code does not report its MCP servers; the chat works without knowing.
+            if subtype != "mcp_status":
+                self.transcript.add_notice("Claude Code: " + text(response.get("error")), error=True)
             return
         data: JsonObject = mapping(response.get("response"))
         if subtype == "initialize":
@@ -582,10 +600,34 @@ class ChatSession:
                 self.refresh_account()
             self.models = _models(data.get("models")) or self.models
             self.permission_mode = text(data.get("current_permission_mode")) or self.permission_mode
+            self._ask_servers()
         elif subtype == "set_model":
             self.model = text(data.get("model")) or self.model
         elif subtype == "set_permission_mode":
             self.permission_mode = text(data.get("mode")) or self.permission_mode
+        elif subtype == "mcp_status":
+            self._servers(data.get("mcpServers"))
+
+    def _ask_servers(self) -> None:
+        """Ask Claude Code which MCP servers it reached; they connect in the background after it starts."""
+        self._servers_due = 0.0
+        if self.running:
+            self._control({"subtype": "mcp_status"})
+
+    def _servers(self, value: object) -> None:
+        states: dict[str, str] = {}
+        connecting: bool = False
+        entry: object
+        for entry in items(value):
+            data: JsonObject = mapping(entry)
+            name: str = text(data.get("name"))
+            if name:
+                states[name] = text(data.get("status"))
+                connecting = connecting or states[name] == "pending"
+        self.servers = states
+        if connecting and self._server_polls < SERVER_POLLS:
+            self._server_polls += 1
+            self._servers_due = time.monotonic() + SERVER_POLL
 
     def _request(self, request_id: str, request: JsonObject) -> None:
         if request.get("subtype") != "can_use_tool":
@@ -619,6 +661,9 @@ class ChatSession:
             self.transcript.finish_turn()
             if self._relaunch:
                 self.relaunch()
+            else:
+                # A server that stopped during the turn is shown as such.
+                self._ask_servers()
         if stopped:
             self.transcript.add_notice("Stopped.")
         elif event.get("is_error") is True or event.get("subtype") not in (None, "success"):
@@ -633,6 +678,8 @@ class ChatSession:
         # Each process has its own queue, so this exit is the current process's.
         self._process = None
         self._pending.clear()
+        self.servers = {}
+        self._servers_due = 0.0
         busy: bool = self._turns > 0
         self._turns = 0
         self._starting = False

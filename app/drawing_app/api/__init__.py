@@ -25,7 +25,16 @@ from .drawing import (
     sketch_mesh,
 )
 from .registry import Image, Tool, ToolError, call, tools
-from .scene import add_primitive, delete_objects, object_info, scene_info, select_objects, transform_object
+from .rhino import rhino_sync_info
+from .scene import (
+    add_primitive,
+    delete_objects,
+    object_info,
+    scene_info,
+    select_objects,
+    stroke_paths,
+    transform_object,
+)
 from .view import frame_objects, set_view, viewport_screenshot
 
 __all__: list[str] = [
@@ -41,6 +50,7 @@ __all__: list[str] = [
     "execute_python",
     "frame_objects",
     "object_info",
+    "rhino_sync_info",
     "scene_info",
     "select_objects",
     "set_active_group",
@@ -49,6 +59,7 @@ __all__: list[str] = [
     "set_tool",
     "set_view",
     "sketch_mesh",
+    "stroke_paths",
     "tools",
     "transform_object",
     "viewport_screenshot",

@@ -205,6 +205,50 @@ def call(name: str, arguments: Mapping[str, object] | None = None) -> object:
     return entry.function(**values)
 
 
+def _number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _row(value: object) -> bool:
+    """A list that reads best on one line: numbers, or points (lists of numbers)."""
+    if not isinstance(value, (list, tuple)):
+        return False
+    item: object
+    for item in value:
+        if isinstance(item, (list, tuple)):
+            inner: object
+            for inner in item:
+                if not _number(inner):
+                    return False
+        elif not _number(item):
+            return False
+    return True
+
+
+def _encode(value: object, depth: int, open_ids: set[int]) -> str:
+    if not isinstance(value, (dict, list, tuple)) or _row(value):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    if id(value) in open_ids:
+        raise ValueError("Circular reference detected")
+    if not value:
+        return "{}" if isinstance(value, dict) else "[]"
+    open_ids.add(id(value))
+    pad: str = "  " * (depth + 1)
+    rows: list[str] = []
+    item: object
+    if isinstance(value, dict):
+        key: object
+        for key, item in value.items():
+            name: str = key if isinstance(key, str) else json.dumps(key, default=str).strip('"')
+            rows.append(f"{pad}{json.dumps(name, ensure_ascii=False)}: {_encode(item, depth + 1, open_ids)}")
+    else:
+        for item in value:
+            rows.append(pad + _encode(item, depth + 1, open_ids))
+    open_ids.discard(id(value))
+    brackets: str = "{}" if isinstance(value, dict) else "[]"
+    return brackets[0] + "\n" + ",\n".join(rows) + "\n" + "  " * depth + brackets[1]
+
+
 def to_json(value: object) -> str:
-    """Tool results as readable JSON text."""
-    return json.dumps(value, indent=2, ensure_ascii=False, default=str)
+    """Tool results as readable JSON text; a position or a path of points stays on one line."""
+    return _encode(value, 0, set())

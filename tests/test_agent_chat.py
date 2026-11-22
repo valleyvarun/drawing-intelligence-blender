@@ -67,6 +67,12 @@ FAKE_CLI: str = textwrap.dedent("""
             reply(message["request_id"], {"model": "claude-" + request["model"]})
         elif kind == "set_permission_mode":
             reply(message["request_id"], {"mode": request["mode"]})
+        elif kind == "mcp_status" and Path("old-cli").exists():
+            emit({"type": "control_response", "response": {
+                "subtype": "error", "request_id": message["request_id"], "error": "Unsupported request"}})
+        elif kind == "mcp_status":
+            listed = Path("servers.json")
+            reply(message["request_id"], {"mcpServers": json.loads(listed.read_text()) if listed.exists() else []})
         else:
             reply(message["request_id"])
 
@@ -92,6 +98,15 @@ FAKE_CLI: str = textwrap.dedent("""
             "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "echo hi"},
             "description": "Say hi", "tool_use_id": "tool-" + request_id}})
 
+    def awaited():
+        # Other control requests can arrive while a prompt or an interrupt is awaited.
+        while True:
+            message = json.loads(next(lines))
+            if message["type"] == "control_request" and message["request"]["subtype"] != "interrupt":
+                control(message)
+                continue
+            return message
+
     turn = 0
     lines = iter(sys.stdin)
     for raw in lines:
@@ -109,7 +124,7 @@ FAKE_CLI: str = textwrap.dedent("""
         emit({"type": "system", "subtype": "init", "session_id": "session-1", "model": "fake-model"})
         if text.startswith("tool"):
             ask("perm-%d" % turn)
-            answer = json.loads(next(lines))
+            answer = awaited()
             Path("decision-%d.json" % turn).write_text(json.dumps(answer))
             behavior = answer["response"]["response"]["behavior"]
             emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tool-perm-%d" % turn,
@@ -122,7 +137,7 @@ FAKE_CLI: str = textwrap.dedent("""
             result()
         elif text == "wait":
             stream("slow-%d" % turn, "Working on it")
-            interrupt = json.loads(next(lines))
+            interrupt = awaited()
             reply(interrupt["request_id"])
             result("error_during_execution")
         else:
@@ -323,7 +338,9 @@ class AgentChatTests(unittest.TestCase):
         self.assertEqual(labels, ["Default (recommended)", "Sonnet 5.5", "Opus 4.8"])
         self.assertEqual(getattr(session.models[1], "efforts"), ("low", "high"))
         self.assertEqual(session.permission_mode, "default")
-        self.assertEqual(self.controls(), [{"subtype": "initialize", "hooks": None}])
+        # Once initialized, Claude Code is asked which MCP servers it reached.
+        self.wait(session, lambda: len(self.controls()) == 2)
+        self.assertEqual(self.controls(), [{"subtype": "initialize", "hooks": None}, {"subtype": "mcp_status"}])
         # The warm process answers the first message.
         session.send("hello")
         self.wait(session, lambda: session.status == "idle" and bool(self.entries(session, "AssistantText")))
@@ -349,9 +366,9 @@ class AgentChatTests(unittest.TestCase):
         session.set_mode("acceptEdits")
         session.set_effort("low")
         session.set_effort("")
-        self.wait(session, lambda: session.model == "claude-haiku" and len(self.controls()) == 5)
+        self.wait(session, lambda: session.model == "claude-haiku" and len(self.controls()) == 6)
         self.assertEqual(
-            self.controls()[1:],
+            self.controls()[2:],
             [
                 {"subtype": "set_model", "model": "haiku"},
                 {"subtype": "set_permission_mode", "mode": "acceptEdits"},
@@ -360,6 +377,48 @@ class AgentChatTests(unittest.TestCase):
             ],
         )
         self.assertEqual(session.permission_mode, "acceptEdits")
+
+    def test_mcp_servers_are_reported_as_they_connect(self) -> None:
+        listed: Path = self.root / "servers.json"
+        connecting: list[dict[str, str]] = [
+            {"name": "blender", "status": "connected"},
+            {"name": "rhino", "status": "pending"},
+            {"status": "nameless"},
+        ]
+        listed.write_text(json.dumps(connecting), encoding="utf-8")
+        session: ChatSession = self.session()
+        with patch.object(self.session_module, "SERVER_POLL", 0.05):
+            session.warm()
+            self.wait(session, lambda: session.servers == {"blender": "connected", "rhino": "pending"})
+            # A server still connecting is asked about again until it has an answer.
+            connecting[1]["status"] = "connected"
+            listed.write_text(json.dumps(connecting[:2]), encoding="utf-8")
+            self.wait(session, lambda: session.servers.get("rhino") == "connected")
+        asked: int = sum(1 for request in self.controls() if request["subtype"] == "mcp_status")
+        self.assertGreaterEqual(asked, 2)
+        time.sleep(0.2)
+        session.poll()
+        # Everything is connected: no more questions until a turn ends.
+        self.assertEqual(sum(1 for request in self.controls() if request["subtype"] == "mcp_status"), asked)
+        connecting[1]["status"] = "failed"
+        listed.write_text(json.dumps(connecting[:2]), encoding="utf-8")
+        session.send("hello")
+        self.wait(session, lambda: session.servers.get("rhino") == "failed")
+        self.assertEqual(self.entries(session, "Notice"), [])
+        session.close()
+        self.assertEqual(session.servers, {})
+
+    def test_claude_code_that_cannot_list_its_servers_is_not_an_error(self) -> None:
+        (self.root / "old-cli").write_text("", encoding="utf-8")
+        session: ChatSession = self.session()
+        session.warm()
+        self.wait(session, lambda: len(self.controls()) == 2)
+        time.sleep(0.2)
+        session.poll()
+        self.assertEqual((session.servers, session.transcript.entries), ({}, []))
+        session.send("hello")
+        self.wait(session, lambda: session.status == "idle" and bool(self.entries(session, "AssistantText")))
+        self.assertEqual(self.entries(session, "Notice"), [])
 
     def test_attachments_travel_inside_the_message_as_content_blocks(self) -> None:
         session: ChatSession = self.session()
@@ -574,6 +633,25 @@ class AgentChatTests(unittest.TestCase):
             self.transcript_module.tool_summary("mcp__blender__draw_stroke", getattr(tool, "input")), "pipe · 2 points"
         )
         self.assertEqual(self.transcript_module.tool_summary("Bash", {"command": "ls   -la"}), "ls -la")
+        # Rhino MCP calls name their server, and a script is summarized by its first line that says something.
+        script: dict[str, object] = {"script": "\n# Roof from the sketch\nimport Rhino\n", "slot": "cheetah"}
+        self.assertEqual(self.transcript_module.tool_label("mcp__rhino__run_python"), ("run_python", "rhino"))
+        self.assertEqual(self.transcript_module.tool_summary("mcp__rhino__run_python", script), "Roof from the sketch")
+        self.assertEqual(self.transcript_module.tool_code("mcp__rhino__run_python", script), script["script"])
+        self.assertEqual(
+            self.transcript_module.tool_summary("mcp__rhino__run_csharp", {"script": "// A box\nvar a = 1;"}), "A box"
+        )
+        self.assertEqual(
+            self.transcript_module.tool_summary("mcp__rhino__run_command", {"command": "_Box 0,0,0 1,1,1"}),
+            "_Box 0,0,0 1,1,1",
+        )
+        self.assertEqual(
+            self.transcript_module.tool_summary("mcp__blender__execute_python", {"code": "\nprint(1)\nx = 2"}),
+            "print(1)",
+        )
+        # Only tools that run code have source to show in an approval card.
+        self.assertEqual(self.transcript_module.tool_code("Bash", {"command": "ls"}), "")
+        self.assertEqual(self.transcript_module.tool_code("mcp__rhino__run_command", {"command": "_Box"}), "")
         transcript.add_approval("r1", "Bash", {"command": "rm x"}, "Remove x")
         transcript.apply(
             {

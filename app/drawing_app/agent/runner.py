@@ -74,4 +74,9 @@ def handle(method: str, params: JsonObject) -> JsonObject:
         return run_tool(text(params.get("name")), mapping(params.get("arguments")))
     if method == "ping":
         return {}
+    if method.startswith("rhino_"):
+        # The Rhino plug-in's live sync (rhino/ at the repository root) uses the same bridge.
+        from .. import rhino
+
+        return rhino.handle(method, params)
     raise ValueError(f"Unknown bridge method: {method}")
