@@ -177,13 +177,19 @@ class AxisSpokeTests(unittest.TestCase):
         setattr(preview, "BrushPreview", MagicMock())
         surface: ModuleType = ModuleType("_spoke.tools.surface")
         setattr(surface, "PaintSurface", MagicMock())
+        live_pipe: ModuleType = ModuleType("_spoke.tools.live_pipe")
+        setattr(live_pipe, "LivePipe", MagicMock())
+        setattr(live_pipe, "upload_mesh", MagicMock())
+        arrays: ModuleType = ModuleType("_spoke.tools.mesh_arrays")
+        for name in ("MeshArrays", "mesh_arrays", "pipe_arrays"):
+            setattr(arrays, name, MagicMock())
         project_module: ModuleType = ModuleType("_spoke.core.project")
         setattr(project_module, "persist_scene", MagicMock())
         tools: ModuleType = ModuleType("_spoke.tools")
         setattr(tools, "layers", layers)
         modules: dict[str, ModuleType] = {}
         item: ModuleType
-        for item in (state, blender, layers, preview, surface, tools, project_module):
+        for item in (state, blender, layers, preview, surface, live_pipe, arrays, tools, project_module):
             modules[item.__name__] = item
         self.modules: dict[str, ModuleType] = modules
         with patch.dict(sys.modules, modules):

@@ -268,6 +268,12 @@ def busy() -> bool:
     return _ACTIVE is not None and (_ACTIVE.drawing.is_drawing or _ACTIVE.navigation.active)
 
 
+def flush_stroke() -> None:
+    """Before a save: the stroke being drawn is written as it is now."""
+    if _ACTIVE is not None:
+        _ACTIVE.drawing.flush()
+
+
 def _transform(payload: tuple[str, int, float]) -> None:
     from ..tools import pencil
     from ..tools.layers import object_locked

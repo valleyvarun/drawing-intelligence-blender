@@ -1,5 +1,34 @@
 # Validation
 
+## 3D Pipe drawing speed (2026-11-22)
+
+Drawing a 3D Pipe slowed down as the stroke grew, and in drawings that already held many strokes. The causes were measured in the app with simulated pointer input, then removed:
+
+- Every frame rebuilt the whole pipe through a Python loop per vertex, and each ray under the pointer made Blender index the grown mesh again. A pipe being drawn now keeps only its newest samples in its own object; each settled length (256 samples) is written once into a spare object, and finishing writes the whole pipe into the stroke's object and removes the spares (`tools/live_pipe.py`). Meshes are written from arrays into attributes (`tools/mesh_arrays.py`).
+- Each stroke had sixteen materials of its own, which made every scene update slower as a drawing filled up. Strokes of one colour now share sixteen materials, and opening a drawing moves its old strokes onto shared ones (`ink_materials`, `share_inks` in `tools/drawing.py`).
+- The translucent-fill handler read every object on every scene update; it now reads only the updated objects, unless something other than an object or a mesh changed.
+- Samples are never closer than a twentieth of the brush radius, so a faint stylus touch with Pressure → Size no longer packs up to 1,024 samples into one pointer move.
+
+Measured on this machine, 2 cm round brush drawn on an object, two pointer events per frame:
+
+| Scene | Before | After |
+| --- | --- | --- |
+| Empty, one stroke grown to about 6,000 samples | 44 frames a second in the first 500 samples, 19 by 1,000, 10 by 2,000, 3 by 6,000 | 83 to 136 throughout, slowest frame 39 ms; 53 to 89 and 52 ms in the last run, on a separate desktop while other programs were in use |
+| Releasing that stroke | about 290 ms | about 50 ms |
+| 300 strokes saved by the old code (4,800 materials) | 13 to 14 frames a second; release 700 ms | 39 to 50 once opened (the move to shared materials took 0.15 s in background mode); release 40 ms |
+| 300 strokes with shared materials | not applicable | 49 to 56 frames a second |
+| 1,000 strokes | 4 frames a second | 21 to 25, measured on an earlier build of this change; Blender's own redraw (25 ms) and scene update (6 to 8 ms) for 1,000 objects are what remain |
+
+The finished mesh is unchanged: against the committed `write_mesh`, 54 pipes and paint strokes (three shapes, 1 to 300 samples, with and without pressure) have identical positions, face corners, edges, opacity levels, shading, ink, and attribute order. While a pipe is drawn, its parts and its own mesh hold exactly the whole pipe's faces at every step checked, and a close-up Workbench render of a curved pipe where two parts meet differs from the finished pipe by under 1% in any pixel.
+
+A drawing of 60 strokes written by the committed code (960 materials) opens with 48 shared materials when named on the command line, when opened through Open, and after saving and opening again; every stroke keeps its vertices, its faces' opacity levels, and the colour of each material slot.
+
+In a real window with simulated input, one run drew a 4,319-sample stroke (three parts in use, none listed in Layers), released it (one object, the whole pipe), undid and redid it, drew another and pressed Esc (stroke and parts gone), saved in the middle of a third (no spare objects left to be written, the stroke's object holding the whole pipe so far) and went on drawing to its release; both finished strokes share the same sixteen materials.
+
+Checks run: Black, Ruff, syntax compilation (117 files), and both Pyright configurations pass with zero errors; the tools were installed in a temporary folder, and Pyright noted that no `python` is on PATH while reporting no errors. All 25 lightweight suites pass, with `test_stroke_updates.py` extended (arrays against the pipe's lists, sections and their caps, the minimum spacing, the live pipe's parts with a stand-in Blender, and geometry loading without numpy), `test_fill_viewport.py` extended (object and mesh updates read only those objects), and stand-ins for the new modules added to `test_axis_spokes.py`. In the engine, `test_live_pipe_native.py` (new), `test_agent_native.py`, `test_project.py`, `test_rhino_sync_native.py`, and `test_sketch_mesh_native.py` pass in background mode; the last one's count of removed materials changed from four sets of sixteen to one shared set. `test_drawing.py` (line 414) and `test_navigation.py` (line 282) stop at the same assertions on the committed code, run again in a worktree. In a window: `test_cursor_views_ui.py` and `test_sketch_mesh_ui.py` pass, and `test_translucent_fill_native.py`, `test_pipe_fill_async_native.py`, and `test_surface_render.py` pass; `test_ui.py` (walk-keymap count) and `test_ui_lifecycle.py` (Units button) stop at their recorded points, so `test_ui.py` did not reach its own pipe drag; `test_pipe_editing_native.py` and `test_pencil_surface_native.py` ran their checks and stopped in their own clean-up at the read-only asset-shelf flag; that was recorded before for the first, and the second stops at the same line on the committed code.
+
+Limits: the input was simulated pointer events, not a hand, and no stylus was used; the stylus path is covered only by the spacing test. Nothing was run on the weaker laptop. The windowed tests after the first timings ran on a separate Windows desktop, where the window is not shown. 3D Paint still rebuilds its whole stroke on every frame; only its upload became faster. A drawing with about a thousand stroke objects stays near 24 frames a second because of what Blender itself spends per object. Opening a drawing with 1,000 old strokes spends about 1.5 s moving them onto shared materials, once; the drawing has to be saved for that to last.
+
 ## Rhino MCP in the chat (2026-11-18)
 
 The Claude Code chat now gets McNeel's Rhino MCP as a second MCP server, so Claude can read a sketch in the drawing and build from it in the Rhino whose model is live-synced. New: `agent/rhino_mcp.py` (finds the router), `agent/rhino_server.py` (runs the router and aims calls at the syncing Rhino), `agent/peer.py` (which process owns a bridge connection), the tools `stroke_paths` and `rhino_sync_info`, the `mcp_status` request in the chat session, and the Rhino lines in the chat panel. The Rhino plug-in was not changed.
@@ -126,6 +155,7 @@ The optional engine checks use isolated Blender processes, not the user's existi
 | `tests/test_agent_mcp.py` | Host-only MCP server process: initialize, tools/list and tools/call relay, errors, discovery file, token rejection, and an absent app. |
 | `tests/test_agent_native.py` | Blender: every scripting tool on real data (strokes, objects, groups, planes, colours, Python), runner results, and the MCP server driving the app through the bridge. |
 | `tests/test_sketch_surface.py` | Host-only Sketch Mesh geometry: loops and corners, lofts through ribs and rings in any drawing order, the outline rules, joined line ends, plane choice and cage detection, the spline, inflated discs, and solids with walls and a base. |
+| `tests/test_live_pipe_native.py` | Blender: array mesh uploads against the pipe's lists; a pipe while it is drawn (its parts and own mesh against the whole pipe, restarting, settling for a save, cancelling); a long stroke through the controller; ink materials shared by colour; and old drawings moved onto shared materials, leaving a changed material alone. |
 | `tests/test_sketch_mesh_native.py` | Blender: every kind of Sketch Mesh surface through the scripting tool with the real triangulation (open edges, shared edges, volume, size), and the tool's confirm and cancel commands on marked lines. |
 | `tests/test_sketch_mesh_ui.py` | Native window events for Sketch Mesh: the Tool Box settings, lines drawn with the mouse, Enter, undo, the Closed and check buttons, and Esc; records `.checks/sketch-mesh-ui-report.json` and three screenshots. |
 | `scripts/static_check.py` | Syntax plus generation of the exact host-editor type-checking context. |

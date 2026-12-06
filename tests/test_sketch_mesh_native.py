@@ -250,8 +250,8 @@ def main() -> None:
         assert built.get("drawing_stroke") and built.users_collection[0].get("drawing_strokes")
         assert api.object_info(built.name)["group"] == state.active_group and not built.show_wire
         assert tuple(round(value, 3) for value in built.data.materials[0].diffuse_color) == (0.0, 0.5, 1.0, 1.0)
-        # The lines' sixteen ink materials each went with them; the mesh has one of its own.
-        assert len(bpy.data.materials) == materials - 4 * 16 + 1, (len(bpy.data.materials), materials)
+        # The sixteen ink materials the four lines shared went with them; the mesh has one of its own.
+        assert len(bpy.data.materials) == materials - 16 + 1, (len(bpy.data.materials), materials)
         counts = measure(built.name)
         assert counts["open"] == 0 and counts["crowded"] == 0 and counts["volume"] > 1.0, counts
         assert "4 lines" in state.status and "lofted" in state.status, state.status

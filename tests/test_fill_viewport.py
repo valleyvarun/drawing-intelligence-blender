@@ -246,6 +246,34 @@ class FillViewportTests(unittest.TestCase):
         self.assertIsNone(self.fills._FILLS[changed.as_pointer()].batch)
         self.assertIsNotNone(self.fills._FILLS[other.as_pointer()].batch)
 
+    def test_object_and_mesh_updates_look_only_at_those_objects(self) -> None:
+        drawn: MagicMock = self.object("Drawn")
+        untouched: MagicMock = self.object("Untouched")
+        obj: MagicMock
+        for obj in (drawn, untouched):
+            obj.id_type, obj.data.id_type = "OBJECT", "MESH"
+        self.track_draw(drawn)
+        untouched.active_material.diffuse_color = (0.2, 0.4, 0.6, 1.0)
+        # A stroke being drawn updates its object and mesh on every frame: no other object is read.
+        updates: list[SimpleNamespace] = []
+        target: MagicMock
+        for target in (drawn, drawn.data):
+            updates.append(SimpleNamespace(is_updated_geometry=True, id=SimpleNamespace(original=target)))
+        untouched.get.reset_mock()
+        self.fills._update(self.scene, SimpleNamespace(updates=updates))
+        untouched.get.assert_not_called()
+        self.assertIn(untouched.as_pointer(), self.fills._FILLS)
+        self.assertIsNone(self.fills._FILLS[drawn.as_pointer()].batch)
+        # The updated object itself is looked at again.
+        drawn.active_material.diffuse_color = (0.2, 0.4, 0.6, 1.0)
+        self.fills._update(self.scene, SimpleNamespace(updates=updates))
+        self.assertNotIn(drawn.as_pointer(), self.fills._FILLS)
+        # Any other kind of update, such as a material's, still looks at every object.
+        material: SimpleNamespace = SimpleNamespace(id_type="MATERIAL", as_pointer=lambda: 999)
+        updates.append(SimpleNamespace(is_updated_geometry=False, id=SimpleNamespace(original=material)))
+        self.fills._update(self.scene, SimpleNamespace(updates=updates))
+        self.assertNotIn(untouched.as_pointer(), self.fills._FILLS)
+
     def test_cached_geometry_is_reused_for_view_and_object_movement(self) -> None:
         obj: MagicMock = self.object("Fill")
         self.fills._draw()

@@ -63,7 +63,7 @@ try {
         try { $testLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
         catch [IO.IOException] { throw 'Another engine validation is running in this checkout.' }
         try {
-            $tests = @('test_drawing.py', 'test_navigation.py', 'test_project.py', 'test_agent_native.py', 'test_sketch_mesh_native.py', 'test_rhino_sync_native.py')
+            $tests = @('test_drawing.py', 'test_navigation.py', 'test_project.py', 'test_agent_native.py', 'test_sketch_mesh_native.py', 'test_rhino_sync_native.py', 'test_live_pipe_native.py')
             if ($UI) { $tests += @('test_ui.py', 'test_ui_lifecycle.py', 'test_sketch_mesh_ui.py', 'test_cursor_views_ui.py') }
             foreach ($testName in $tests) {
                 $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $appRoot 'run.ps1'),

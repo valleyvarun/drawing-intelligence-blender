@@ -30,6 +30,17 @@ def _prepare_scene() -> None:
     ensure_scene()
 
 
+def _share_inks() -> None:
+    """A drawing saved before inks were shared carries sixteen materials for every stroke; opening it shares them."""
+    from .tools.drawing import share_inks
+
+    error: RuntimeError | ReferenceError | AttributeError | TypeError
+    try:
+        share_inks()
+    except (RuntimeError, ReferenceError, AttributeError, TypeError) as error:
+        print(f"Sharing ink materials: {error}")
+
+
 def _application_preferences() -> None:
     """Engine preferences for a dedicated application; nothing is written to a Blender profile."""
     preferences: Any = bpy.context.preferences
@@ -167,15 +178,18 @@ def _load_post(_unused: Any) -> None:
     restore_scene()
     if not bpy.app.background and not bpy.app.timers.is_registered(_start_workspace):
         bpy.app.timers.register(_start_workspace, first_interval=0.2)
+    _share_inks()
 
 
 @bpy.app.handlers.persistent
 def _save_pre(_unused: Any) -> None:
+    from .core.controller import flush_stroke
     from .core.project import persist_scene, saving_startup_file
     from .tools import extruder, printer
     from .ui import layout
 
-    # A 3D print still forming, or a tube still being laid, is written as it is now.
+    # A pipe being drawn, a 3D print still forming, or a tube still being laid, is written as it is now.
+    flush_stroke()
     printer.flush()
     extruder.flush()
     layout.capture_widths(bpy.context)
@@ -270,6 +284,8 @@ def register() -> None:
     _install_agent()
     _prepare_scene()
     project.restore_scene()
+    # A drawing named on the command line is already open.
+    _share_inks()
     bpy.app.handlers.load_post.append(_load_post)
     bpy.app.handlers.load_pre.append(_load_pre)
     bpy.app.handlers.save_pre.append(_save_pre)

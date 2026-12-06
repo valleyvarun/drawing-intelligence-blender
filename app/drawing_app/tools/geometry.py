@@ -80,9 +80,13 @@ class PaintChart:
     cache: PaintCache
 
 
-def resample(previous: Sample, current: Sample) -> list[Sample]:
+def resample(previous: Sample, current: Sample, minimum: float = 0.0) -> list[Sample]:
+    """Evenly spaced samples up to the current one, a fifth of the thinner end's radius apart.
+
+    `minimum` is the closest they may be: a faint stylus touch shrinks the radius, and would pack in thousands.
+    """
     distance: float = length(add(current.position, mul(previous.position, -1.0)))
-    spacing: float = max(1e-6, min(previous.radius, current.radius) * 0.2)
+    spacing: float = max(1e-6, minimum, min(previous.radius, current.radius) * 0.2)
     if distance < spacing:
         return []
     count: int = min(1024, max(1, math.ceil(distance / spacing)))
@@ -116,11 +120,8 @@ class PipeCache:
     frames: list[tuple[Vec3, Vec3, Vec3]] = field(default_factory=list)
 
 
-def pipe_mesh(
-    samples: list[Sample], shape: str, cache: PipeCache | None = None
-) -> tuple[list[Vec3], list[Face], list[float]]:
-    """Extend the pipe body, revising only the previous endpoint's tangent."""
-    body: PipeCache = cache if cache is not None else PipeCache()
+def extend_pipe(samples: list[Sample], shape: str, body: PipeCache) -> None:
+    """Add the rings of samples the cache has not seen, revising only the previous endpoint's tangent."""
     if body.shape != shape or len(samples) < body.processed:
         body.points.clear()
         body.faces.clear()
@@ -167,40 +168,82 @@ def pipe_mesh(
                 b: int = (index - 1) * count + (side + 1) % count
                 faces.append((a, b, b + count, a + count))
     body.processed = len(samples)
-    # End caps are transient; keep the cached body ready for the next sample.
-    points, faces, opacity = list(points), list(faces), list(opacity)
-    if samples:
-        if shape == "circle":
-            endpoint: int
-            sign: float
-            for endpoint, sign in ((0, -1.0), (len(samples) - 1, 1.0)):
-                sample = samples[endpoint]
-                right, around, tangent = frames[endpoint]
-                previous: int = endpoint * count
-                ring: int
-                for ring in range(1, 6):
-                    angle: float = ring * math.pi / 12.0
-                    center: Vec3 = add(sample.position, mul(tangent, sign * sample.radius * math.sin(angle)))
-                    offset: int = len(points)
-                    for x, y in outline:
-                        points.append(
-                            add(center, mul(add(mul(right, x), mul(around, y)), sample.radius * math.cos(angle)))
-                        )
-                        opacity.append(sample.opacity)
-                    for side in range(count):
-                        next_side: int = (side + 1) % count
-                        face: Face = (previous + side, previous + next_side, offset + next_side, offset + side)
-                        faces.append(tuple(reversed(face)) if sign < 0 else face)
-                    previous = offset
-                tip: int = len(points)
-                points.append(add(sample.position, mul(tangent, sign * sample.radius)))
+
+
+def pipe_caps(
+    samples: list[Sample], shape: str, frames: list[tuple[Vec3, Vec3, Vec3]], first: int, last: int, base: int
+) -> tuple[list[Vec3], list[Face], list[float]]:
+    """Caps for the stroke's own ends within rings `first`..`last`, numbered after that section's `base` vertices.
+
+    A section that starts or stops partway along the stroke is left open there.
+    """
+    outline: list[tuple[float, float]] = profile(shape)
+    count: int = len(outline)
+    points: list[Vec3] = []
+    faces: list[Face] = []
+    opacity: list[float] = []
+    ends: list[tuple[int, float]] = []
+    if first == 0:
+        ends.append((0, -1.0))
+    if last == len(samples) - 1:
+        ends.append((last, 1.0))
+    endpoint: int
+    sign: float
+    side: int
+    face: Face
+    for endpoint, sign in ends:
+        previous: int = (endpoint - first) * count
+        if shape != "circle":
+            face = tuple(range(previous, previous + count))
+            faces.append(tuple(reversed(face)) if sign < 0 else face)
+            continue
+        sample: Sample = samples[endpoint]
+        right: Vec3
+        around: Vec3
+        tangent: Vec3
+        right, around, tangent = frames[endpoint]
+        ring: int
+        for ring in range(1, 6):
+            angle: float = ring * math.pi / 12.0
+            center: Vec3 = add(sample.position, mul(tangent, sign * sample.radius * math.sin(angle)))
+            offset: int = base + len(points)
+            x: float
+            y: float
+            for x, y in outline:
+                points.append(add(center, mul(add(mul(right, x), mul(around, y)), sample.radius * math.cos(angle))))
                 opacity.append(sample.opacity)
-                for side in range(count):
-                    face = (previous + side, previous + (side + 1) % count, tip)
-                    faces.append(tuple(reversed(face)) if sign < 0 else face)
-        else:
-            faces.append(tuple(reversed(range(count))))
-            faces.append(tuple(range((len(samples) - 1) * count, len(samples) * count)))
+            for side in range(count):
+                next_side: int = (side + 1) % count
+                face = (previous + side, previous + next_side, offset + next_side, offset + side)
+                faces.append(tuple(reversed(face)) if sign < 0 else face)
+            previous = offset
+        tip: int = base + len(points)
+        points.append(add(sample.position, mul(tangent, sign * sample.radius)))
+        opacity.append(sample.opacity)
+        for side in range(count):
+            face = (previous + side, previous + (side + 1) % count, tip)
+            faces.append(tuple(reversed(face)) if sign < 0 else face)
+    return points, faces, opacity
+
+
+def pipe_mesh(
+    samples: list[Sample], shape: str, cache: PipeCache | None = None
+) -> tuple[list[Vec3], list[Face], list[float]]:
+    """The whole pipe: its rings, then a cap on each end."""
+    body: PipeCache = cache if cache is not None else PipeCache()
+    extend_pipe(samples, shape, body)
+    # End caps are transient; the cached body stays ready for the next sample.
+    points: list[Vec3] = list(body.points)
+    faces: list[Face] = list(body.faces)
+    opacity: list[float] = list(body.opacity)
+    if samples:
+        cap_points: list[Vec3]
+        cap_faces: list[Face]
+        cap_opacity: list[float]
+        cap_points, cap_faces, cap_opacity = pipe_caps(samples, shape, body.frames, 0, len(samples) - 1, len(points))
+        points.extend(cap_points)
+        faces.extend(cap_faces)
+        opacity.extend(cap_opacity)
     return points, faces, opacity
 
 

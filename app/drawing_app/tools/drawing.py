@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import struct
 import time
 from copy import deepcopy
 from typing import Any
@@ -11,7 +12,9 @@ from ..core.blender import Vector, bpy
 from ..core.state import NOZZLE_TOOLS, PIPE_TOOLS, STROKE_TOOLS, AppState, Brush, Vec3, get_state
 from . import canvas, layers
 from .canvas import Hit, place_cursor
-from .geometry import Face, PaintCache, PipeCache, Sample, paint_mesh, pipe_mesh, resample
+from .geometry import Face, PaintCache, PipeCache, Sample, extend_pipe, paint_mesh, resample
+from .live_pipe import LivePipe, upload_mesh
+from .mesh_arrays import MeshArrays, mesh_arrays, pipe_arrays
 from .preview import BrushPreview
 from .surface import PaintSurface
 
@@ -19,6 +22,10 @@ from .surface import PaintSurface
 SKETCH: str = "drawing_sketch"
 # Sketch lines finished so far; the sketch is counted again when this changes.
 _SKETCH_LINES: int = 0
+# Marks an ink material with its colour and opacity level, so strokes of one colour share their materials.
+INK: str = "drawing_ink"
+# The name of the material last seen with each mark.
+_INKS: dict[str, str] = {}
 
 
 def sketch_lines_drawn() -> int:
@@ -70,6 +77,119 @@ def material(brush: Brush) -> Any:
     return result
 
 
+def _ink_mark(color: Vec3, level: int) -> str:
+    return f"{struct.pack('<3f', *color).hex()}:{level:02d}"
+
+
+def _marked(item: Any, mark: str) -> bool:
+    """Whether a material carries this mark and still has the colour it stands for."""
+    if item.get(INK) != mark:
+        return False
+    color: Vec3 = (float(item.diffuse_color[0]), float(item.diffuse_color[1]), float(item.diffuse_color[2]))
+    return _ink_mark(color, int(mark[-2:])) == mark
+
+
+def _ink(mark: str) -> Any:
+    """The shared material with this mark, unless it is gone or was given another colour since."""
+    found: Any = bpy.data.materials.get(_INKS.get(mark, ""))
+    return found if found is not None and _marked(found, mark) else None
+
+
+def ink_materials(color: Vec3) -> list[Any]:
+    """One material for each of the sixteen opacity levels of an ink colour.
+
+    Every stroke of that colour shares them: a set apiece made each scene update slower as a drawing filled up.
+    """
+    marks: list[str] = []
+    level: int
+    for level in range(16):
+        marks.append(_ink_mark(color, level))
+    mark: str
+    for mark in marks:
+        if _ink(mark) is None:
+            # A file load or an undo may have brought inks this session has not met.
+            item: Any
+            for item in bpy.data.materials:
+                found: Any = item.get(INK)
+                if isinstance(found, str):
+                    _INKS[found] = item.name
+            break
+    result: list[Any] = []
+    for level, mark in enumerate(marks):
+        entry: Any = _ink(mark)
+        if entry is None:
+            entry = material(Brush(color=color, opacity=level / 15.0))
+            entry.name = f"Drawing Ink {level:02d}"
+            entry[INK] = mark
+            _INKS[mark] = entry.name
+        result.append(entry)
+    return result
+
+
+def _private_ink(item: Any, level: int) -> bool:
+    """Whether a material is an untouched ink of this level from before inks were shared."""
+    if not str(item.name).startswith("Drawing Ink") or item.get(INK) is not None:
+        return False
+    if str(item.surface_render_method) != "DITHERED" or abs(float(item.diffuse_color[3]) - level / 15.0) > 1e-4:
+        return False
+    tree: Any = item.node_tree
+    if tree is None or len(tree.nodes) != 3 or len(tree.links) != 3:
+        return False
+    node: Any
+    for node in tree.nodes:
+        if node.bl_idname == "ShaderNodeVertexColor" and node.layer_name == "Ink":
+            return True
+    return False
+
+
+def share_inks() -> int:
+    """Move strokes drawn before inks were shared onto shared materials; returns how many materials went.
+
+    A drawing saved with sixteen materials for each stroke updates several times slower than it needs to.
+    """
+    # Looked up here, not by name: a search of thousands of materials for every slot would take minutes.
+    shared: dict[str, Any] = {}
+    item: Any
+    for item in bpy.data.materials:
+        found: Any = item.get(INK)
+        if isinstance(found, str) and found not in shared and _marked(item, found):
+            shared[found] = item
+    removed: dict[int, Any] = {}
+    seen: set[int] = set()
+    obj: Any
+    for obj in bpy.data.objects:
+        if obj.type != "MESH" or not obj.get("drawing_stroke") or obj.get("drawing_kind") not in ("paint", "pipe"):
+            continue
+        mesh: Any = obj.data
+        key: int = int(mesh.as_pointer())
+        if key in seen or len(mesh.materials) != 16:
+            continue
+        seen.add(key)
+        level: int
+        for level in range(16):
+            item = mesh.materials[level]
+            if item is None or not _private_ink(item, level):
+                continue
+            color: Vec3 = (float(item.diffuse_color[0]), float(item.diffuse_color[1]), float(item.diffuse_color[2]))
+            mark: str = _ink_mark(color, level)
+            kept: Any = shared.get(mark)
+            if kept is None:
+                # The first of its kind becomes the shared one.
+                item[INK] = mark
+                shared[mark] = item
+                _INKS[mark] = item.name
+            else:
+                mesh.materials[level] = kept
+                removed[int(item.as_pointer())] = item
+    count: int = 0
+    for item in removed.values():
+        if item.users == 0:
+            # Nothing uses it, and no editor shows a drawing that is only now opening: skip those slow searches.
+            bpy.data.materials.remove(item, do_unlink=False, do_ui_user=False)
+            count += 1
+    return count
+
+
 def write_mesh(
     obj: Any,
     samples: list[Sample],
@@ -79,42 +199,24 @@ def write_mesh(
     surface: PaintSurface | None = None,
     pipe_cache: PipeCache | None = None,
 ) -> None:
-    points: list[tuple[float, float, float]]
-    faces: list[Face]
-    alphas: list[float]
-    if surface is not None:
-        points, faces, alphas = surface.paint(samples, brush.shape)
+    arrays: MeshArrays
+    if surface is None and kind != "paint":
+        body: PipeCache = pipe_cache if pipe_cache is not None else PipeCache()
+        extend_pipe(samples, brush.shape, body)
+        arrays = pipe_arrays(samples, brush.shape, body, 0, len(samples) - 1)
     else:
+        points: list[tuple[float, float, float]]
+        faces: list[Face]
+        alphas: list[float]
         points, faces, alphas = (
-            paint_mesh(samples, brush.shape, cache) if kind == "paint" else pipe_mesh(samples, brush.shape, pipe_cache)
+            surface.paint(samples, brush.shape) if surface is not None else paint_mesh(samples, brush.shape, cache)
         )
-    mesh: Any = obj.data
-    mesh.clear_geometry()
-    mesh.from_pydata(points, [], faces, shade_flat=kind != "pipe" or brush.shape != "circle")
-    color: Any = mesh.color_attributes.get("Ink") or mesh.color_attributes.new(
-        name="Ink", type="FLOAT_COLOR", domain="POINT"
-    )
-    data: list[float] = []
-    alpha: float
-    for alpha in alphas:
-        data.extend((*brush.color, alpha))
-    color.data.foreach_set("color", data)
-    material_indices: list[int] = []
-    face: Face
-    for face in faces:
-        total: float = 0.0
-        index: int
-        for index in face:
-            total += alphas[index]
-        average: float = total / max(1, len(face))
-        material_indices.append(min(15, max(0, round(average * 15.0))))
-    mesh.polygons.foreach_set("material_index", material_indices)
-    mesh.polygons.foreach_set("use_smooth", [kind == "pipe" and brush.shape == "circle"] * len(faces))
-    mesh.update()
+        arrays = mesh_arrays(points, faces, alphas)
+    upload_mesh(obj.data, arrays, brush.color, kind == "pipe" and brush.shape == "circle")
 
 
 def stroke_object(context: Any, kind: str, brush: Brush, sketch: bool = False) -> Any:
-    """A new paint or pipe stroke in the active group, with one material per opacity level.
+    """A new paint or pipe stroke in the active group, with its ink's material for each opacity level.
 
     A Sketch Mesh line is a pipe marked as part of the sketch waiting to become a surface.
     """
@@ -127,12 +229,8 @@ def stroke_object(context: Any, kind: str, brush: Brush, sketch: bool = False) -
         obj[SKETCH] = True
     obj["drawing_shape"] = brush.shape
     obj.color = (*brush.color, brush.opacity)
-    ink: Any = material(brush)
-    level: int
-    for level in range(16):
-        entry: Any = ink if level == 0 else ink.copy()
-        entry.name = f"Drawing Ink {level:02d}"
-        entry.diffuse_color = (*brush.color, level / 15.0)
+    entry: Any
+    for entry in ink_materials(brush.color):
         obj.data.materials.append(entry)
     obj.show_wire = False
     return obj
@@ -172,7 +270,10 @@ class DrawingController:
         self._last_hover: float = 0.0
         self._paint_cache: PaintCache | None = None
         self._paint_surface: PaintSurface | None = None
-        self._pipe_cache: PipeCache | None = None
+        # A pipe being drawn: only its newest samples are rebuilt each frame.
+        self._live: LivePipe | None = None
+        # The closest two samples may be, whatever the stylus pressure.
+        self._spacing: float = 0.0
         self._uploaded_samples: int = 0
         # 3D Printer or 3D Extruder: the button is held and material is flowing; the start is the canvas it follows.
         self._pouring: bool = False
@@ -243,15 +344,10 @@ class DrawingController:
             self._brush.shape = "circle"
             self._brush.hardness = self._brush.opacity = 1.0
             self._brush.pressure_size = self._brush.pressure_hardness = self._brush.pressure_opacity = False
-        self._pipe_cache = PipeCache() if self._kind == "pipe" else None
         self._uploaded_samples = 0
-        self._paint_cache = (
-            PaintCache(
-                max(1e-6, self._brush.radius / max(1e-12, float(context.scene.unit_settings.scale_length)) * 0.125)
-            )
-            if self._kind == "paint"
-            else None
-        )
+        radius: float = self._brush.radius / max(1e-12, float(context.scene.unit_settings.scale_length))
+        self._spacing = radius * 0.05
+        self._paint_cache = PaintCache(max(1e-6, radius * 0.125)) if self._kind == "paint" else None
         self._area, self._region, self._scene = area, region, context.scene
         self._samples = [self._sample(context, event, location)]
         self._source = location.source
@@ -267,6 +363,7 @@ class DrawingController:
             else None
         )
         self._object = stroke_object(context, self._kind, self._brush, sketch=self._tool == "sketch")
+        self._live = LivePipe(context.scene, self._object, self._brush) if self._kind == "pipe" else None
         self._upload()
         return True
 
@@ -274,15 +371,10 @@ class DrawingController:
         if self._object is None or self._uploaded_samples == len(self._samples):
             return
         started: float = time.monotonic()
-        write_mesh(
-            self._object,
-            self._samples,
-            self._brush,
-            self._kind,
-            self._paint_cache,
-            self._paint_surface,
-            self._pipe_cache,
-        )
+        if self._live is not None:
+            self._live.update(self._samples)
+        else:
+            write_mesh(self._object, self._samples, self._brush, self._kind, self._paint_cache, self._paint_surface)
         self._uploaded_samples = len(self._samples)
         self._last_upload = started
         self._area.tag_redraw()
@@ -404,7 +496,7 @@ class DrawingController:
                     sample: Sample = self._sample(context, event, location)
                     if get_state().axes_spokes:
                         self._axis_tip = sample
-                    self._samples.extend(resample(self._samples[-1], sample))
+                    self._samples.extend(resample(self._samples[-1], sample, self._spacing))
                     self._preview.update(area, region, location, self._samples[-1].radius)
                     self.tick()
                 return True
@@ -431,6 +523,11 @@ class DrawingController:
             return self.begin(context, event, area, region)
         return False
 
+    def flush(self) -> None:
+        """Before a save: a pipe being drawn is written whole into its own object."""
+        if self._object is not None and self._live is not None:
+            self._live.settle(self._samples)
+
     def finish(self, context: Any) -> None:
         if self._pouring:
             self._stop_pour()
@@ -444,10 +541,13 @@ class DrawingController:
         if get_state().axes_spokes and self._axis_tip is not None and self._samples:
             if self._axis_tip.position != self._samples[-1].position:
                 self._samples.append(self._axis_tip)
-        self._upload()
         obj: Any = self._object
         if obj is None:
             return
+        if self._live is not None:
+            self._live.settle(self._samples)
+        else:
+            self._upload()
         store_samples(obj, self._samples)
         if self._tool == "sketch":
             _SKETCH_LINES += 1
@@ -460,7 +560,7 @@ class DrawingController:
         self._samples = []
         self._paint_cache = None
         self._paint_surface = None
-        self._pipe_cache = None
+        self._live = None
         self._axis = None
         self._axis_tip = None
         if bpy.ops.ed.undo_push.poll():
@@ -469,6 +569,8 @@ class DrawingController:
 
     def cancel(self) -> None:
         self._stop_pour()
+        if self._live is not None:
+            self._live.cancel()
         obj: Any = self._object
         if obj is not None:
             data: Any = obj.data
@@ -484,7 +586,7 @@ class DrawingController:
         self._samples = []
         self._paint_cache = None
         self._paint_surface = None
-        self._pipe_cache = None
+        self._live = None
         self._axis = None
         self._axis_tip = None
         self._preview.clear()

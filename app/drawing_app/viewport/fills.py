@@ -82,10 +82,19 @@ def _update(scene: Any, depsgraph: Any) -> None:
     if _SAVING or _SELECTING:
         return
     changed: set[int] = set()
+    objects: list[Any] = []
+    # Updates of objects and meshes alone concern those objects; any other kind may touch any fill.
+    others: bool = False
     update: Any
     for update in depsgraph.updates:
+        item: Any = update.id.original
         if update.is_updated_geometry:
-            changed.add(int(update.id.original.as_pointer()))
+            changed.add(int(item.as_pointer()))
+        kind: str = str(getattr(item, "id_type", ""))
+        if kind == "OBJECT":
+            objects.append(item)
+        elif kind != "MESH":
+            others = True
     key: int
     fill: Fill
     for key, fill in tuple(_FILLS.items()):
@@ -94,7 +103,14 @@ def _update(scene: Any, depsgraph: Any) -> None:
                 fill.batch = None
         except ReferenceError:
             del _FILLS[key]
-    _refresh(scene)
+    if others or not objects:
+        _refresh(scene)
+        return
+    # A stroke being drawn updates on every frame; looking at every object each time slowed drawing.
+    obj: Any
+    for obj in objects:
+        if obj.type == "MESH":
+            prepare(obj)
 
 
 @bpy.app.handlers.persistent
