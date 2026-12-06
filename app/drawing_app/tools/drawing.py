@@ -10,9 +10,10 @@ from typing import Any
 
 from ..core.blender import Vector, bpy
 from ..core.state import NOZZLE_TOOLS, PIPE_TOOLS, STROKE_TOOLS, AppState, Brush, Vec3, get_state
-from . import canvas, layers
+from . import canvas, glue_gun, layers
 from .canvas import Hit, place_cursor
 from .geometry import Face, PaintCache, PipeCache, Sample, extend_pipe, paint_mesh, resample
+from .glue_gun import GlueGun, Placed, Trace
 from .live_pipe import LivePipe, upload_mesh
 from .mesh_arrays import MeshArrays, mesh_arrays, pipe_arrays
 from .preview import BrushPreview
@@ -26,6 +27,8 @@ _SKETCH_LINES: int = 0
 INK: str = "drawing_ink"
 # The name of the material last seen with each mark.
 _INKS: dict[str, str] = {}
+# Stands in for a canvas point where a glue-gun stroke has none yet.
+_NOWHERE: Hit = Hit((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), "")
 
 
 def sketch_lines_drawn() -> int:
@@ -279,10 +282,13 @@ class DrawingController:
         self._pouring: bool = False
         self._pour_tool: str = ""
         self._pour_start: Hit | None = None
+        # A glue-gun stroke being drawn: recorded flat, with no object until its place is found after release.
+        self._trace: Trace | None = None
+        self._glue: GlueGun = GlueGun()
 
     @property
     def is_drawing(self) -> bool:
-        return self._object is not None or self._pouring
+        return self._object is not None or self._pouring or self._trace is not None
 
     @property
     def viewport_context(self) -> tuple[Any, Any] | None:
@@ -309,8 +315,13 @@ class DrawingController:
             # Material falls straight down, so the nozzle's footprint lies flat.
             self._preview.update(area, region, _flat(location), radius)
             return location
-        if state.axes_spokes and not state.cursor_placing:
+        gluing: bool = glue_gun.wanted(state)
+        if (state.axes_spokes or gluing) and not state.cursor_placing:
             pipe: Hit | None = canvas.pipe_hit(context, event, area, region, radius)
+            if pipe is not None and gluing:
+                # The footprint shows on the pipe; the canvas is still where an unglued stroke would go.
+                self._preview.update(area, region, pipe, radius, pipe.source)
+                return location
             if pipe is not None:
                 location, recognized = pipe, pipe.source
         self._preview.update(area, region, location, radius, recognized)
@@ -320,16 +331,14 @@ class DrawingController:
         if self.is_drawing or get_state().tool not in STROKE_TOOLS:
             return False
         location: Hit | None = self._target(context, event, area, region)
+        if glue_gun.wanted(get_state()) and glue_gun.has_pipes(context):
+            # With no other pipe to glue to, the glue gun draws as 3D Pipe does, below.
+            return self._begin_trace(context, event, area, region, location)
         if location is None:
             get_state().status = "No drawing surface under the pointer"
             return True
-        layers.ensure_scene(context)
-        if not layers.can_draw(context):
-            get_state().status = "The active drawing group is hidden or locked"
+        if not self._ready(context):
             return True
-        if not self._undo_started and bpy.ops.ed.undo_push.poll():
-            bpy.ops.ed.undo_push(message="Drawing session")
-            self._undo_started = True
         if get_state().tool in NOZZLE_TOOLS:
             self._area, self._region, self._scene = area, region, context.scene
             self._pour_start = location
@@ -366,6 +375,126 @@ class DrawingController:
         self._live = LivePipe(context.scene, self._object, self._brush) if self._kind == "pipe" else None
         self._upload()
         return True
+
+    def _ready(self, context: Any) -> bool:
+        """Whether a stroke can start in the active group; the first one opens the drawing session's undo step."""
+        layers.ensure_scene(context)
+        if not layers.can_draw(context):
+            get_state().status = "The active drawing group is hidden or locked"
+            return False
+        if not self._undo_started and bpy.ops.ed.undo_push.poll():
+            bpy.ops.ed.undo_push(message="Drawing session")
+            self._undo_started = True
+        return True
+
+    def _begin_trace(self, context: Any, event: Any, area: Any, region: Any, location: Hit | None) -> bool:
+        """Start a glue-gun stroke: recorded flat until release, whether or not the pointer is on the canvas."""
+        if not self._ready(context):
+            return True
+        self._brush = deepcopy(get_state().brush)
+        self._tool = self._kind = "pipe"
+        radius: float = self._brush.radius / max(1e-12, float(context.scene.unit_settings.scale_length))
+        self._spacing = radius * 0.05
+        self._area, self._region, self._scene = area, region, context.scene
+        # The stroke as 3D Pipe draws it on the canvas, for when it passes fewer than two pipes.
+        self._samples = [self._sample(context, event, location)] if location is not None else []
+        self._source = location.source if location is not None else ""
+        self._axis = None
+        self._axis_tip = None
+        self._trace = glue_gun.start(
+            context, area, region, self._brush, self._spacing, location.position if location is not None else None
+        )
+        glue_gun.record(self._trace, event, self._sample(context, event, _NOWHERE))
+        self._glue.live = self._trace
+        area.tag_redraw()
+        return True
+
+    def _trace_move(self, context: Any, event: Any) -> None:
+        """Follow the pointer with a glue-gun stroke: its flat path, and its samples on the canvas."""
+        trace: Trace | None = self._trace
+        if trace is None:
+            return
+        location: Hit | None = self._canvas_target(context, event) if self._samples else None
+        if location is not None:
+            self._samples.extend(resample(self._samples[-1], self._sample(context, event, location), self._spacing))
+        mark: Sample = self._sample(context, event, _NOWHERE)
+        glue_gun.record(trace, event, mark)
+        self._preview.update(self._area, self._region, location, mark.radius)
+
+    def _release_trace(self) -> None:
+        """Hand a glue-gun stroke over to be placed; drawing goes on while its place is found."""
+        trace: Trace | None = self._trace
+        if trace is None:
+            return
+        trace.canvas = self._samples
+        self._glue.live = None
+        self._glue.submit(trace)
+        self._trace = None
+        self._samples = []
+        get_state().status = "Glue gun: placing the stroke"
+
+    def _add_placed(self, context: Any, placed: Placed) -> None:
+        """Add a glue-gun stroke to the scene where it was placed, as one undo step."""
+        from ..core.project import persist_scene
+
+        trace: Trace = placed.trace
+        try:
+            if context.scene != trace.scene:
+                # Another drawing was opened since.
+                return
+            if not placed.samples:
+                get_state().status = "No drawing surface under the pointer"
+                trace.area.tag_redraw()
+                return
+            obj: Any = stroke_object(context, "pipe", trace.brush)
+            write_mesh(obj, placed.samples, trace.brush, "pipe")
+            store_samples(obj, placed.samples)
+            get_state().status = (
+                f"Pipe stroke glued to {placed.glued[0]} and {placed.glued[1]} · {len(placed.samples)} samples"
+                if placed.glued is not None
+                else f"Pipe stroke · {len(placed.samples)} samples"
+            )
+            if placed.glued is not None:
+                self._preview.flash(placed.glued)
+            if bpy.ops.ed.undo_push.poll():
+                persist_scene()
+                bpy.ops.ed.undo_push(message="3D pipe stroke")
+            trace.area.tag_redraw()
+        except ReferenceError:
+            # Its scene or viewport is gone.
+            pass
+
+    def resolve(self, context: Any) -> None:
+        """Go on finding places for released glue-gun strokes: a few milliseconds a frame, one stroke at most."""
+        if self._object is not None or self._pouring or not self._glue.waiting:
+            # A stroke with an object of its own is being drawn; an undo step now would keep it half drawn.
+            return
+        placed: Placed | None = self._glue.step()
+        if placed is not None:
+            self._add_placed(context, placed)
+
+    def _settle(self, context: Any) -> None:
+        """Place every released glue-gun stroke now, oldest first."""
+        while self._glue.waiting:
+            placed: Placed | None = self._glue.step(math.inf)
+            if placed is not None:
+                self._add_placed(context, placed)
+
+    def _canvas_target(self, context: Any, event: Any) -> Hit | None:
+        """Where the pointer meets the canvas the stroke began on."""
+        if self._source in ("ground", "plane", "cursor"):
+            origin: Any
+            direction: Any
+            origin, direction = canvas.ray(event, self._area, self._region)
+            return canvas.intersect(
+                origin,
+                direction,
+                Vector(self._samples[0].position),
+                Vector(self._samples[0].normal),
+                self._source,
+            )
+        location: Hit | None = canvas.hit(context, event, self._area, self._region)
+        return location if location is not None and location.source == self._source else None
 
     def _upload(self) -> None:
         if self._object is None or self._uploaded_samples == len(self._samples):
@@ -469,29 +598,14 @@ class DrawingController:
                 self._finish(context)
                 return True
             if event.type in ("MOUSEMOVE", "INBETWEEN_MOUSEMOVE"):
-                location: Hit | None
-                if get_state().axes_spokes:
-                    location = self._axis_target(context, event, area, region)
-                elif self._source in ("ground", "plane", "cursor"):
-                    origin: Any
-                    direction: Any
-                    origin, direction = canvas.ray(event, area, region)
-                    location = canvas.intersect(
-                        origin,
-                        direction,
-                        Vector(self._samples[0].position),
-                        Vector(self._samples[0].normal),
-                        self._source,
-                    )
-                else:
-                    location = canvas.hit(context, event, area, region)
-                if (
-                    not get_state().axes_spokes
-                    and self._source not in ("ground", "plane", "cursor")
-                    and location is not None
-                    and location.source != self._source
-                ):
-                    location = None
+                if self._trace is not None:
+                    self._trace_move(context, event)
+                    return True
+                location: Hit | None = (
+                    self._axis_target(context, event, area, region)
+                    if get_state().axes_spokes
+                    else self._canvas_target(context, event)
+                )
                 if location is not None:
                     sample: Sample = self._sample(context, event, location)
                     if get_state().axes_spokes:
@@ -524,20 +638,25 @@ class DrawingController:
         return False
 
     def flush(self) -> None:
-        """Before a save: a pipe being drawn is written whole into its own object."""
+        """Before a save: a pipe being drawn is written whole, and released glue-gun strokes take their places."""
         if self._object is not None and self._live is not None:
             self._live.settle(self._samples)
+        self._settle(bpy.context)
 
     def finish(self, context: Any) -> None:
         if self._pouring:
             self._stop_pour()
         elif self.is_drawing:
             self._finish(context)
+        self._settle(context)
 
     def _finish(self, context: Any) -> None:
         global _SKETCH_LINES
         from ..core.project import persist_scene
 
+        if self._trace is not None:
+            self._release_trace()
+            return
         if get_state().axes_spokes and self._axis_tip is not None and self._samples:
             if self._axis_tip.position != self._samples[-1].position:
                 self._samples.append(self._axis_tip)
@@ -569,6 +688,9 @@ class DrawingController:
 
     def cancel(self) -> None:
         self._stop_pour()
+        # A glue-gun stroke being drawn has no object yet; released ones still take their places.
+        self._trace = None
+        self._glue.live = None
         if self._live is not None:
             self._live.cancel()
         obj: Any = self._object
@@ -597,4 +719,5 @@ class DrawingController:
 
     def destroy(self) -> None:
         self.cancel()
+        self._glue.destroy()
         self._preview.destroy()

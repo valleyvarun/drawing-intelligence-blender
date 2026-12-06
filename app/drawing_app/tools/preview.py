@@ -9,7 +9,7 @@ from typing import Any
 
 from ..core.blender import Matrix, Vector, batch_for_shader, bpy, gpu, view3d_utils
 from ..core.state import STROKE_TOOLS, Vec3, get_state
-from ..viewport.navigation import AXIS_COLORS
+from ..core.theme import Rgb, colors
 from .canvas import Hit, axis_directions
 from .geometry import add, basis, mul, profile
 
@@ -24,9 +24,10 @@ class BrushPreview:
         self._line_shader: Any = None
         self._fill_shader: Any = None
         self._entered: str = ""
-        self._recognized: str = ""
+        # Strokes lit up for a moment, and each one's triangles.
+        self._recognized: tuple[str, ...] = ()
         self._expires: float = 0.0
-        self._recognition_batch: Any = None
+        self._recognition_batches: dict[str, Any] = {}
         self._timer: Callable[[], float | None] = self._tick
         self._last_error: str = ""
 
@@ -35,12 +36,18 @@ class BrushPreview:
         if recognition != self._entered:
             self._entered = recognition
             if recognition:
-                self._recognized = recognition
-                self._expires = time.monotonic() + 1.0
-                self._recognition_batch = None
-                if not bpy.app.timers.is_registered(self._timer):
-                    bpy.app.timers.register(self._timer, first_interval=0.1)
+                self.flash((recognition,))
         area.tag_redraw()
+
+    def flash(self, names: tuple[str, ...]) -> None:
+        """Light strokes up for a second: one recognized under the pointer, or those a stroke was glued to."""
+        self._recognized = names
+        self._expires = time.monotonic() + 1.0
+        self._recognition_batches = {}
+        if not bpy.app.timers.is_registered(self._timer):
+            bpy.app.timers.register(self._timer, first_interval=0.1)
+        if self._area is not None:
+            self._area.tag_redraw()
 
     def clear(self) -> None:
         self._hit = None
@@ -52,8 +59,8 @@ class BrushPreview:
         if self._area is not None:
             self._area.tag_redraw()
         if time.monotonic() >= self._expires:
-            self._recognized = ""
-            self._recognition_batch = None
+            self._recognized = ()
+            self._recognition_batches = {}
             return None
         return 0.1
 
@@ -105,7 +112,8 @@ class BrushPreview:
                         add(center, mul(add(mul(right, second[0]), mul(up, second[1])), self._radius)),
                     )
                 )
-            self._line(points, (1.0, 0.85, 0.2, 1.0), 1.5)
+            footprint: Rgb = colors().footprint
+            self._line(points, (*footprint, 1.0), 1.5)
             self._line(
                 [
                     add(center, mul(right, -self._radius * 0.18)),
@@ -113,7 +121,7 @@ class BrushPreview:
                     add(center, mul(up, -self._radius * 0.18)),
                     add(center, mul(up, self._radius * 0.18)),
                 ],
-                (1.0, 0.85, 0.2, 0.9),
+                (*footprint, 0.9),
                 1.0,
             )
             if get_state().axes_spokes:
@@ -146,17 +154,23 @@ class BrushPreview:
             for axis, direction in axis_directions(position, view, self._region):
                 dx: float = direction[0] * radius * 2.0 / self._region.width
                 dy: float = direction[1] * radius * 2.0 / self._region.height
-                self._line([(x - dx, y - dy, 0.0), (x + dx, y + dy, 0.0)], (*AXIS_COLORS[axis], 0.9), 1.2)
+                self._line([(x - dx, y - dy, 0.0), (x + dx, y + dy, 0.0)], (*colors().axes[axis], 0.9), 1.2)
 
     def _draw_recognition(self) -> None:
         if not self._recognized or time.monotonic() >= self._expires:
             return
-        obj: Any = bpy.data.objects.get(self._recognized)
+        name: str
+        for name in self._recognized:
+            self._draw_recognized(name)
+
+    def _draw_recognized(self, name: str) -> None:
+        obj: Any = bpy.data.objects.get(name)
         if obj is None or obj.type != "MESH" or not obj.visible_get():
             return
         if self._fill_shader is None:
             self._fill_shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-        if self._recognition_batch is None:
+        batch: Any = self._recognition_batches.get(name)
+        if batch is None:
             obj.data.calc_loop_triangles()
             points: list[Vec3] = []
             vertex: Any
@@ -166,12 +180,13 @@ class BrushPreview:
             triangle: Any
             for triangle in obj.data.loop_triangles:
                 indices.append((int(triangle.vertices[0]), int(triangle.vertices[1]), int(triangle.vertices[2])))
-            self._recognition_batch = batch_for_shader(self._fill_shader, "TRIS", {"pos": points}, indices=indices)
+            batch = batch_for_shader(self._fill_shader, "TRIS", {"pos": points}, indices=indices)
+            self._recognition_batches[name] = batch
         self._fill_shader.bind()
-        self._fill_shader.uniform_float("color", (1.0, 0.38, 0.03, 0.8))
+        self._fill_shader.uniform_float("color", (*colors().recognized, 0.8))
         with gpu.matrix.push_pop():
             gpu.matrix.multiply_matrix(obj.matrix_world)
-            self._recognition_batch.draw(self._fill_shader)
+            batch.draw(self._fill_shader)
 
     def destroy(self) -> None:
         if bpy.app.timers.is_registered(self._timer):
@@ -181,4 +196,4 @@ class BrushPreview:
             self._handler = None
         self._hit = None
         self._area = self._region = None
-        self._recognition_batch = None
+        self._recognition_batches = {}

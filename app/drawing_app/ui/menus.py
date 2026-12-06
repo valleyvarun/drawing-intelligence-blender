@@ -57,8 +57,9 @@ def rename(kind: str, key: str, name: str) -> None:
     bpy.ops.drawing.rename_item("INVOKE_DEFAULT", target_kind=kind, target_key=key, new_name=name)
 
 
-def locate_claude() -> None:
-    bpy.ops.drawing.locate_claude("INVOKE_DEFAULT")
+def locate_assistant() -> None:
+    """Open the file browser to choose the program of the chat's assistant."""
+    bpy.ops.drawing.locate_assistant("INVOKE_DEFAULT")
 
 
 def choose_attachments() -> None:
@@ -133,6 +134,7 @@ class DRAWING_MT_rendering(bpy.types.Menu):
     def draw(self, context: Any) -> None:
         _item(self.layout, "Light mode", "theme", "light")
         _item(self.layout, "Dark mode", "theme", "dark")
+        _item(self.layout, "White mode", "theme", "white")
 
 
 class DRAWING_MT_windows(bpy.types.Menu):
@@ -145,11 +147,11 @@ class DRAWING_MT_windows(bpy.types.Menu):
         _item(self.layout, "Copy Claude Code MCP Command", "window", "mcp_command")
 
 
-class DRAWING_OT_locate_claude(bpy.types.Operator):
-    """Choose the Claude Code executable used by the chat panel."""
+class DRAWING_OT_locate_assistant(bpy.types.Operator):
+    """Choose the program of the chat's assistant: Claude Code, Codex, or Antigravity."""
 
-    bl_idname: str = "drawing.locate_claude"
-    bl_label: str = "Use Claude Code"
+    bl_idname: str = "drawing.locate_assistant"
+    bl_label: str = "Use This Program"
     filepath: str
     filter_glob: str
 
@@ -209,7 +211,7 @@ class DRAWING_HT_topbar(bpy.types.Header):
 _CLASSES: tuple[type, ...] = (
     DRAWING_OT_ui_action,
     DRAWING_OT_rename_item,
-    DRAWING_OT_locate_claude,
+    DRAWING_OT_locate_assistant,
     DRAWING_OT_attach_files,
     DRAWING_MT_file,
     DRAWING_MT_edit,
@@ -252,9 +254,9 @@ def install(dispatch: Callable[[str, object], None]) -> None:
     DRAWING_OT_rename_item.__annotations__["target_kind"] = bpy.props.StringProperty(options={"HIDDEN"})
     DRAWING_OT_rename_item.__annotations__["target_key"] = bpy.props.StringProperty(options={"HIDDEN"})
     DRAWING_OT_rename_item.__annotations__["new_name"] = bpy.props.StringProperty(name="Name")
-    DRAWING_OT_locate_claude.__annotations__["filepath"] = bpy.props.StringProperty(subtype="FILE_PATH")
-    DRAWING_OT_locate_claude.__annotations__["filter_glob"] = bpy.props.StringProperty(
-        default="*.exe;claude*", options={"HIDDEN"}
+    DRAWING_OT_locate_assistant.__annotations__["filepath"] = bpy.props.StringProperty(subtype="FILE_PATH")
+    DRAWING_OT_locate_assistant.__annotations__["filter_glob"] = bpy.props.StringProperty(
+        default="*.exe;*.cmd;claude*;codex*;agy*", options={"HIDDEN"}
     )
     # Several files can be chosen at once; every file type is offered.
     DRAWING_OT_attach_files.__annotations__["directory"] = bpy.props.StringProperty(

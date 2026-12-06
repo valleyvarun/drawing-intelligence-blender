@@ -56,9 +56,31 @@ class PopupSlider:
     scale: float = 1.0
 
 
+@dataclass(frozen=True)
+class MenuRow:
+    """A row of the chat's menus: a choice, the name of a section, or a dividing line."""
+
+    label: str = ""
+    action: str = ""
+    payload: object = None
+    # A second, smaller line under the label.
+    detail: str = ""
+    checked: bool = False
+    # One of the chat's line icons, by name.
+    icon: str = ""
+    # "item", "heading", or "separator".
+    kind: str = "item"
+    enabled: bool = True
+    tooltip: str = ""
+
+
 @dataclass
 class Popup:
-    """An open dropdown menu; `key` is the button that opened it, which refreshes its sliders."""
+    """An open dropdown menu; `key` is the button that opened it, which refreshes its sliders.
+
+    A chat menu has `rows` in place of items: it opens above its button, from `bottom` up, with its left
+    edge at `x` (its right edge when `right`), and scrolls when it is taller than the panel.
+    """
 
     area: int
     x: float
@@ -66,6 +88,10 @@ class Popup:
     items: list[MenuItem]
     key: str = ""
     sliders: list[PopupSlider] = field(default_factory=list)
+    rows: list[MenuRow] = field(default_factory=list)
+    bottom: float = 0.0
+    right: bool = False
+    scroll: float = 0.0
 
 
 @dataclass(frozen=True)

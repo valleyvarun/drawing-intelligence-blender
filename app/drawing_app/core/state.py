@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import colorsys
 import json
 import math
 import os
@@ -103,11 +104,44 @@ def clean_color(value: object) -> Vec3 | None:
 
 
 NAVIGATION_MODES: tuple[str, ...] = ("orbit", "fly", "walk")
+# Looks of the whole app; core/theme.py holds their colours.
+THEMES: tuple[str, ...] = ("light", "dark", "white")
 # Walk settings' ranges in metres: walk_speed per second, eye_level above the surface below.
 WALK_LIMITS: dict[str, tuple[float, float]] = {"walk_speed": (0.1, 20.0), "eye_level": (0.1, 10.0)}
 
 # Purple #70197C (sRGB 112, 25, 124): every drawing tool's colour when the app opens.
 DEFAULT_COLOR: Vec3 = srgb_to_linear((0x70 / 255, 0x19 / 255, 0x7C / 255))
+# Lightness of the Tool Box's preset colours on each side of the default's own (0.29).
+PRESET_DARKER: tuple[float, ...] = (0.13, 0.21)
+PRESET_LIGHTER: tuple[float, ...] = (0.41, 0.55, 0.72)
+
+
+def shade(color: Vec3, lightness: float) -> Vec3:
+    """A linear colour at another lightness as shown on screen, with its hue and saturation kept."""
+    hue: float
+    saturation: float
+    hue, _, saturation = colorsys.rgb_to_hls(*linear_to_srgb(color))
+    return srgb_to_linear(colorsys.hls_to_rgb(hue, max(0.0, min(1.0, lightness)), saturation))
+
+
+def _presets() -> tuple[Vec3, ...]:
+    colors: list[Vec3] = []
+    lightness: float
+    for lightness in PRESET_DARKER:
+        colors.append(shade(DEFAULT_COLOR, lightness))
+    # The default itself, exactly, so it is the marked preset when the app opens.
+    colors.append(DEFAULT_COLOR)
+    for lightness in PRESET_LIGHTER:
+        colors.append(shade(DEFAULT_COLOR, lightness))
+    return tuple(colors)
+
+
+# The preset colours of every drawing tool: shades of the default violet, dark to light.
+PRESET_COLORS: tuple[Vec3, ...] = _presets()
+# The chat's assistants; agent/__init__.py starts each one's own program.
+AGENT_PROVIDERS: tuple[str, ...] = ("claude", "codex", "antigravity")
+# Saved preferences carry this number. Files from before 2 open in the white look once: it became the default.
+PREFERENCES_REVISION: int = 2
 
 
 @dataclass
@@ -225,7 +259,7 @@ class AppState:
     # A Sketch Mesh sketch is open. Its brush is up while the tool is "sketch"; with the brush down the
     # tool is Select, Move, Rotate, or Scale, for moving drawing planes between lines.
     sketching: bool = False
-    theme: str = "light"
+    theme: str = "white"
     units: str = "m"
     # Right-drag navigation: "orbit", "fly", or "walk".
     navigation: str = "orbit"
@@ -239,6 +273,8 @@ class AppState:
     drawing_plane: bool = False
     on_object: bool = False
     axes_spokes: bool = False
+    # 3D Pipe method: a stroke drawn across two other pipes lies on the plane through them.
+    glue_gun: bool = False
     cursor_active: bool = False
     cursor_placed: bool = False
     cursor_placing: bool = False
@@ -259,12 +295,23 @@ class AppState:
     # Window position and size in Blender's coordinates (x, y, width, height); maximized by default.
     window_geometry: tuple[int, int, int, int] | None = None
     window_maximized: bool = True
+    # The chat's assistant, one of AGENT_PROVIDERS; empty until the user has chosen one.
+    agent_provider: str = ""
     # Claude Code executable chosen in the chat panel; empty finds it automatically.
     agent_cli: str = ""
     # Chat model alias, permission mode, and effort; empty values follow Claude Code's own settings.
     agent_model: str = ""
     agent_mode: str = ""
     agent_effort: str = ""
+    # The same four choices for Codex and for Antigravity.
+    codex_cli: str = ""
+    codex_model: str = ""
+    codex_mode: str = ""
+    codex_effort: str = ""
+    antigravity_cli: str = ""
+    antigravity_model: str = ""
+    antigravity_mode: str = ""
+    antigravity_effort: str = ""
     # "Browse the web" in the chat's + menu: Claude may search and read web pages without asking.
     agent_web: bool = False
     # Clayers' share of the right panel's height; the chat below gets the rest.
@@ -289,6 +336,7 @@ def save_preferences() -> None:
     payload["tool"] = "select"
     payload["sketching"] = False
     payload["cursor_placing"] = False
+    payload["revision"] = PREFERENCES_REVISION
     temporary: Path = folder / f"drawing-preferences-{os.getpid()}.tmp"
     destination: Path = folder / "drawing-preferences.json"
     encoded: str = json.dumps(payload, indent=2)
@@ -325,11 +373,16 @@ def load_preferences() -> None:
         data: dict[str, object] = cast(dict[str, object], decoded)
         name: str
         choices: dict[str, tuple[str, ...]] = {
-            "theme": ("light", "dark"),
+            "theme": THEMES,
             "units": ("m", "mm"),
             "navigation": NAVIGATION_MODES,
         }
+        revision: object = data.get("revision")
+        current: bool = isinstance(revision, int) and not isinstance(revision, bool) and revision >= 2
         for name in choices:
+            if name == "theme" and not current:
+                # Saved before white became the default look: open in white once.
+                continue
             value: object = data.get(name)
             if isinstance(value, str) and value in choices[name]:
                 setattr(_STATE, name, value)
@@ -353,13 +406,19 @@ def load_preferences() -> None:
         limit: object = data.get("fps_limit")
         if isinstance(limit, int) and limit in (0, 30, 60, 120):
             _STATE.fps_limit = limit
-        cli: object = data.get("agent_cli")
-        if isinstance(cli, str) and len(cli) < 1024:
-            _STATE.agent_cli = cli
-        for name in ("agent_model", "agent_mode", "agent_effort"):
+        provider: object = data.get("agent_provider")
+        if isinstance(provider, str) and provider in AGENT_PROVIDERS:
+            _STATE.agent_provider = provider
+        for name in ("agent_cli", "codex_cli", "antigravity_cli"):
             value = data.get(name)
-            if isinstance(value, str) and len(value) <= 64 and value.replace("-", "").replace("_", "").isalnum():
+            if isinstance(value, str) and len(value) < 1024:
                 setattr(_STATE, name, value)
+        prefix: str
+        for prefix in ("agent", "codex", "antigravity"):
+            for name in (prefix + "_model", prefix + "_mode", prefix + "_effort"):
+                value = data.get(name)
+                if _agent_choice(value):
+                    setattr(_STATE, name, value)
         share: object = data.get("layers_share")
         if isinstance(share, (float, int)) and not isinstance(share, bool) and 0.1 <= share <= 0.9:
             _STATE.layers_share = float(share)
@@ -372,6 +431,24 @@ def load_preferences() -> None:
         restore_window(data.get("window_geometry"), data.get("window_maximized"))
     except (OSError, ValueError, TypeError):
         _STATE.status = "Saved preferences could not be read; using defaults."
+
+
+# What a model, mode, or effort name may hold besides letters and digits (as in gpt-5.1-codex and opus[1m]).
+_CHOICE_MARKS: frozenset[str] = frozenset("-_.:/[]@+ ")
+
+
+def _agent_choice(value: object) -> bool:
+    """Whether a saved model, mode, or effort is a name an assistant could have given.
+
+    Short and plain, and never an option: Claude Code takes these on its command line.
+    """
+    if not isinstance(value, str) or not 0 < len(value) <= 128 or value[0] in "- ":
+        return False
+    character: str
+    for character in value:
+        if not character.isalnum() and character not in _CHOICE_MARKS:
+            return False
+    return True
 
 
 def restore_window(geometry: object, maximized: object) -> None:

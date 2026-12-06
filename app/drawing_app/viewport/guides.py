@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Any, TypeAlias, TypedDict, cast
 
 # Blender & local imports
+from ..core import blender_theme
 from ..core.blender import Vector, batch_for_shader, blf, bpy, gpu, view3d_utils
 from ..core.state import Vec3, get_state
+from ..core.theme import Palette, colors
 from . import fills
-from .navigation import AXIS_COLORS, GIZMO_CENTER, AxisHandle, axis_handles
+from .navigation import GIZMO_CENTER, AxisHandle, axis_handles
 
 # ----------------------------------------------------------------------
 # 1. TYPES
@@ -139,7 +141,8 @@ def configure_viewport(area: Any) -> None:
     if area is None or area.type != "VIEW_3D":
         return
     identifier: int = int(area.as_pointer())
-    theme: str = get_state().theme
+    look: Palette = colors()
+    theme: str = look.name
     first: bool = identifier not in _CONFIGURED
     space: Any = area.spaces.active
 
@@ -171,10 +174,10 @@ def configure_viewport(area: Any) -> None:
     space.shading.curvature_valley_factor = 1.0
     space.shading.show_specular_highlight = False
     space.shading.show_object_outline = False
-    space.shading.object_outline_color = (0.02, 0.02, 0.02) if theme == "light" else (0.9, 0.9, 0.9)
-    # grey background in the light theme, near-black in the dark theme
+    space.shading.object_outline_color = look.view_outline
+    # grey background in the light theme, near-black in the dark theme, white in the white theme
     space.shading.background_type = "VIEWPORT"
-    space.shading.background_color = (0.32, 0.32, 0.32) if theme == "light" else (0.035, 0.035, 0.04)
+    space.shading.background_color = look.view_background
 
     # --- 4) OVERLAYS: FLOOR GRID WITH X AND Y AXES, NOTHING ELSE ---
 
@@ -190,11 +193,12 @@ def configure_viewport(area: Any) -> None:
     space.overlay.show_wireframes = False
     space.overlay.wireframe_threshold = 1.0
 
-    # --- 5) THEME COLOURS FOR MESH WIRES AND AXES ---
+    # --- 5) THEME COLOURS: BLENDER'S OWN INTERFACE, THEN MESH WIRES AND AXES ---
 
-    bpy.context.preferences.themes[0].view_3d.wire = (0.015, 0.015, 0.015) if theme == "light" else (0.9, 0.9, 0.9)
+    blender_theme.apply(look)
+    bpy.context.preferences.themes[0].view_3d.wire = look.view_wire
     theme_ui: Any = bpy.context.preferences.themes[0].user_interface
-    theme_ui.axis_x, theme_ui.axis_y, theme_ui.axis_z = AXIS_COLORS
+    theme_ui.axis_x, theme_ui.axis_y, theme_ui.axis_z = look.axes
 
     # --- 6) FIRST TIME ONLY: DEFAULT PERSPECTIVE CAMERA ---
 
@@ -491,8 +495,8 @@ def _draw_labels(labels: list[Label], region: Any, rv3d: Any, opacity: float) ->
     _TEXT_SHADER.bind()
     _TEXT_SHADER.uniform_float("viewProjection", rv3d.perspective_matrix)
     _TEXT_SHADER.uniform_float("viewportSize", (float(region.width), float(region.height)))
-    # ruler yellow
-    _TEXT_SHADER.uniform_float("textColor", (1.0, 0.85, 0.1, opacity))
+    # ruler yellow, or ink in the white theme
+    _TEXT_SHADER.uniform_float("textColor", (*colors().ruler_text, opacity))
     _TEXT_SHADER.uniform_sampler("atlas", _TEXTURE)
     batch.draw(_TEXT_SHADER)
 
@@ -556,7 +560,7 @@ def _draw_world() -> None:
                 end[axis] += extent
                 _line(
                     [(start[0], start[1], start[2]), (end[0], end[1], end[2])],
-                    (*AXIS_COLORS[axis], opacity),
+                    (*colors().axes[axis], opacity),
                     1.25,
                     region,
                 )
@@ -587,7 +591,7 @@ def _draw_world() -> None:
                 )
             for mode, opacity in (("GREATER", 0.16), ("LESS_EQUAL", 1.0)):
                 gpu.state.depth_test_set(mode)
-                _line(marker_points, (1.0, 0.85, 0.1, opacity), 1.5, region)
+                _line(marker_points, (*colors().ruler_marker, opacity), 1.5, region)
     # report a new error once instead of every frame
     except (RuntimeError, ValueError, TypeError, AttributeError) as error:
         message: str = f"Viewport guide: {error}"
@@ -630,28 +634,29 @@ def _draw_corner() -> None:
     blend: str = str(gpu.state.blend_get())
     gpu.state.blend_set("ALPHA")
     try:
+        look: Palette = colors()
         handles: list[AxisHandle] = axis_handles(rv3d)
         handle: AxisHandle
         # spokes first, so the handle discs sit on top
         for handle in handles:
-            color: Color = (*AXIS_COLORS[handle.axis], 0.9)
+            color: Color = (*look.axes[handle.axis], 0.9)
             _line([(GIZMO_CENTER[0], GIZMO_CENTER[1], 0.0), (handle.x, handle.y, 0.0)], color, 1.5, region)
         # positive handles: filled disc, dark letter; negative: ring with a coloured "-X" style label
         for handle in handles:
-            color = (*AXIS_COLORS[handle.axis], 1.0)
+            color = (*look.axes[handle.axis], 1.0)
             _circle(handle.x, handle.y, 11.5, color)
             if handle.sign < 0:
-                _circle(handle.x, handle.y, 9.5, (0.10, 0.11, 0.12, 1.0))
+                _circle(handle.x, handle.y, 9.5, look.gizmo_back)
             text: str = ("-" if handle.sign < 0 else "") + "XYZ"[handle.axis]
             blf.size(0, 11 if handle.sign < 0 else 13)
             dimensions: Any = blf.dimensions(0, text)
             blf.position(0, handle.x - dimensions[0] * 0.5, handle.y - dimensions[1] * 0.5, 0.0)
-            blf.color(0, *(color if handle.sign < 0 else (0.05, 0.05, 0.05, 1.0)))
+            blf.color(0, *(color if handle.sign < 0 else look.gizmo_letter))
             blf.draw(0, text)
         # object counts in the top-left, below the toolbar
         if get_state().hud:
             blf.size(0, 12)
-            blf.color(0, 0.9, 0.9, 0.9, 1.0)
+            blf.color(0, *look.hud)
             blf.position(0, 12.0, region.height - 58.0, 0.0)
             blf.draw(0, f"Objects: {len(context.scene.objects)}  Selected: {len(context.selected_objects)}")
     finally:

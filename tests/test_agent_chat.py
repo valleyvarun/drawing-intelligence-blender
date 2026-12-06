@@ -163,7 +163,9 @@ class AgentChatTests(unittest.TestCase):
         with patch.dict(sys.modules, {"_chat": package, "_chat.transcript": transcript}):
             attachments: ModuleType = module("_chat.attachments", "app/drawing_app/agent/attachments.py")
             with patch.dict(sys.modules, {"_chat.attachments": attachments}):
-                self.session_module: ModuleType = module("_chat.session", "app/drawing_app/agent/session.py")
+                provider: ModuleType = module("_chat.provider", "app/drawing_app/agent/provider.py")
+                with patch.dict(sys.modules, {"_chat.provider": provider}):
+                    self.session_module: ModuleType = module("_chat.session", "app/drawing_app/agent/session.py")
         self.transcript_module: ModuleType = transcript
         self.attachments: ModuleType = attachments
         self.folder: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory()

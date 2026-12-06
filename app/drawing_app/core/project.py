@@ -128,7 +128,15 @@ def restore_view(area: Any) -> None:
 
 def restore_scene() -> None:
     name: str
-    for name in ("drawing_plane", "on_object", "axes_spokes", "cursor_active", "cursor_placed", "cursor_placing"):
+    for name in (
+        "drawing_plane",
+        "on_object",
+        "axes_spokes",
+        "glue_gun",
+        "cursor_active",
+        "cursor_placed",
+        "cursor_placing",
+    ):
         setattr(get_state(), name, False)
     get_state().active_plane = "Ground Plane"
     get_state().active_group = "Default Drawing"
@@ -139,9 +147,12 @@ def restore_scene() -> None:
         return
     try:
         data: dict[str, Any] = json.loads(str(raw))
-        for name in ("drawing_plane", "on_object", "axes_spokes", "cursor_active", "cursor_placed"):
+        for name in ("drawing_plane", "on_object", "axes_spokes", "glue_gun", "cursor_active", "cursor_placed"):
             if isinstance(data.get(name), bool):
                 setattr(get_state(), name, data[name])
+        if get_state().axes_spokes:
+            # One drawing method at a time.
+            get_state().glue_gun = False
         for name in ("active_plane", "active_group"):
             if isinstance(data.get(name), str):
                 setattr(get_state(), name, data[name])

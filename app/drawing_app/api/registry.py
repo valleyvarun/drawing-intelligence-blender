@@ -50,7 +50,12 @@ class Tool:
             "name": self.name,
             "description": self.description,
             "inputSchema": self.schema,
-            "annotations": {"readOnlyHint": self.read_only, "destructiveHint": self.approval},
+            # Only a tool that runs code can reach beyond the app; the others act on the drawing alone.
+            "annotations": {
+                "readOnlyHint": self.read_only,
+                "destructiveHint": self.approval,
+                "openWorldHint": self.approval,
+            },
         }
 
 

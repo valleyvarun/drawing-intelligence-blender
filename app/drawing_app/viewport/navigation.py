@@ -19,11 +19,6 @@ Drag: TypeAlias = Literal["", "gizmo"]
 WHEEL_STEP: float = 1.2
 GIZMO_CENTER: Point = (76.0, 76.0)
 GIZMO_RADIUS: float = 43.0
-AXIS_COLORS: tuple[tuple[float, float, float], ...] = (
-    (170.0 / 255.0, 96.0 / 255.0, 96.0 / 255.0),
-    (113.0 / 255.0, 163.0 / 255.0, 118.0 / 255.0),
-    (79.0 / 255.0, 125.0 / 255.0, 160.0 / 255.0),
-)
 
 
 @dataclass(frozen=True)

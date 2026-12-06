@@ -21,71 +21,50 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import IO, Literal, TypeAlias
 
 from .attachments import MAX_ATTACHMENTS, Attachment, AttachmentError, content
+from .provider import (
+    STOP_GRACE,
+    Account,
+    Choice,
+    Decision,
+    Launch,
+    LaunchError,
+    ModelChoice,
+    Status,
+    effort_choices,
+)
 from .transcript import Approval, JsonObject, Transcript, items, mapping, text
 
-Status: TypeAlias = Literal["idle", "starting", "working", "waiting", "stopping"]
-Decision: TypeAlias = Literal["allow", "always", "deny"]
+__all__: list[str] = [
+    "MODES",
+    "STOP_GRACE",
+    "Account",
+    "ChatSession",
+    "Decision",
+    "Launch",
+    "LaunchError",
+    "ModelChoice",
+    "Status",
+    "plan_label",
+]
+
 # Events from the reader threads: a decoded JSON line, or the process exit code.
 QueueItem: TypeAlias = tuple[Literal["event"], JsonObject] | tuple[Literal["exit"], int]
-# Results of account commands run in the background: status data, or a sign-in/out exit code.
+# Results of commands run in the background: status data, or a sign-in/out exit code.
 AccountItem: TypeAlias = tuple[Literal["status"], JsonObject] | tuple[Literal["signed_in", "signed_out"], int]
 
-# The CLI gets this long to honour an interrupt before it is stopped.
-STOP_GRACE: float = 6.0
 # While an MCP server is still connecting, Claude Code is asked about its servers again this often,
 # at most this many times.
 SERVER_POLL: float = 1.5
 SERVER_POLLS: int = 40
 # Permission modes offered in the panel, as in the VS Code extension.
-MODES: tuple[tuple[str, str], ...] = (
+MODES: tuple[Choice, ...] = (
     ("default", "Ask before edits"),
     ("acceptEdits", "Edit automatically"),
     ("plan", "Plan mode"),
 )
-
-
-class LaunchError(Exception):
-    """Claude Code cannot be started; the message tells the user what to do."""
-
-
-@dataclass(frozen=True)
-class Launch:
-    """How to start Claude Code for this application."""
-
-    command: list[str]
-    cwd: str
-    mcp_config: JsonObject = field(default_factory=dict)
-    allowed_tools: list[str] = field(default_factory=list)
-    disallowed_tools: list[str] = field(default_factory=list)
-    system_prompt: str = ""
-    env: dict[str, str] = field(default_factory=dict)
-    # Empty values leave Claude Code's own settings in charge.
-    model: str = ""
-    permission_mode: str = ""
-    effort: str = ""
-
-
-@dataclass(frozen=True)
-class Account:
-    """The Claude account Claude Code is signed in with; `signed_in` is None until known."""
-
-    email: str = ""
-    plan: str = ""
-    signed_in: bool | None = None
-
-
-@dataclass(frozen=True)
-class ModelChoice:
-    """A model from Claude Code's own list, with the effort levels it supports."""
-
-    value: str
-    label: str
-    description: str
-    efforts: tuple[str, ...]
 
 
 def plan_label(value: str) -> str:
@@ -131,6 +110,8 @@ class ChatSession:
         self.transcript: Transcript = Transcript()
         # The model actually answering, as Claude Code resolves it (for example claude-opus-5-5).
         self.model: str = ""
+        # Claude Code's own version number, once it has said (with the first reply).
+        self.version: str = ""
         self.session_id: str = ""
         self.cost: float = 0.0
         # Claude Code could not be found; the panel offers to locate it.
@@ -152,6 +133,8 @@ class ChatSession:
         self._pending: dict[str, str] = {}
         # Conversation to continue when the CLI is started again.
         self._resume: str = ""
+        # This process has answered its first request; one that stops before that could not carry the conversation on.
+        self._ready: bool = False
         # Tool names the user allowed for the rest of this chat.
         self._allowed: set[str] = set()
         # Files and app context waiting to go with the next message.
@@ -178,6 +161,28 @@ class ChatSession:
         if self._turns > 0:
             return "starting" if self._starting else "working"
         return "idle"
+
+    @property
+    def conversation_id(self) -> str:
+        """Claude Code's session id for this conversation; empty until it has one."""
+        return self.session_id or self._resume
+
+    @property
+    def mode(self) -> str:
+        return self.permission_mode
+
+    @property
+    def modes(self) -> tuple[Choice, ...]:
+        return MODES
+
+    @property
+    def effort(self) -> str:
+        # Claude Code does not report its effort; the saved choice is what the panel shows.
+        return ""
+
+    def efforts(self, chosen: str) -> tuple[Choice, ...]:
+        """Effort levels of the chosen model, as Claude Code lists them."""
+        return effort_choices(self.models, chosen, self.model)
 
     def warm(self) -> None:
         """Start Claude Code ahead of the first message, as opening the VS Code panel does.
@@ -266,7 +271,7 @@ class ChatSession:
             approval.status = "denied"
             self._permission(request_id, {"behavior": "deny", "message": "The user declined this in the app."})
             return
-        approval.status = "allowed"
+        approval.status = "always" if decision == "always" else "allowed"
         if decision == "always":
             self._allowed.add(approval.tool_name)
         self._permission(request_id, {"behavior": "allow", "updatedInput": approval.input})
@@ -281,6 +286,11 @@ class ChatSession:
         self._resume = ""
         self._allowed.clear()
         self.attachments = []
+
+    def resume(self, conversation: str) -> None:
+        """Start a new chat that carries on an earlier Claude Code session (from History)."""
+        self.reset()
+        self._resume = conversation
 
     def close(self) -> None:
         """Stop the CLI process; the conversation can be resumed by the next message."""
@@ -501,6 +511,7 @@ class ChatSession:
         self._queue = queue.Queue()
         self._errors.clear()
         self._starting = True
+        self._ready = False
         self._server_polls = 0
         threading.Thread(target=self._read, args=(process, self._queue), daemon=True, name="claude-stdout").start()
         threading.Thread(target=self._read_errors, args=(process,), daemon=True, name="claude-stderr").start()
@@ -564,6 +575,7 @@ class ChatSession:
         if kind == "system" and event.get("subtype") == "init":
             self._starting = False
             self.model = text(event.get("model")) or self.model
+            self.version = text(event.get("claude_code_version")) or self.version
             self.session_id = text(event.get("session_id")) or self.session_id
             self.permission_mode = text(event.get("permissionMode")) or self.permission_mode
         elif kind == "control_request":
@@ -591,6 +603,7 @@ class ChatSession:
             return
         data: JsonObject = mapping(response.get("response"))
         if subtype == "initialize":
+            self._ready = True
             account: JsonObject = mapping(data.get("account"))
             email: str = text(account.get("email"))
             if email:
@@ -648,6 +661,9 @@ class ChatSession:
         self.transcript.add_approval(request_id, name, tool_input, description)
 
     def _result(self, event: JsonObject) -> None:
+        if self._resume and not self._ready and event.get("is_error") is True:
+            # Claude Code could not find the conversation to carry on; its exit, which follows, says so.
+            return
         self._turns = max(0, self._turns - 1)
         self._starting = False
         self.session_id = text(event.get("session_id")) or self.session_id
@@ -685,7 +701,16 @@ class ChatSession:
         self._starting = False
         self._stop_requested = 0.0
         self.transcript.finish_turn()
+        details: str = "\n".join(list(self._errors)[-6:]).strip()
+        if code != 0 and self._resume and not self._ready and "conversation" in details.lower():
+            # The conversation from History is gone, or was made in another folder: start afresh next time.
+            self._resume = ""
+            self.session_id = ""
+            self.transcript.add_notice(
+                "The earlier conversation could not be reopened, so the next message starts a new one."
+                + (" Send your message again." if busy else "")
+            )
+            return
         if busy or code != 0:
-            details: str = "\n".join(list(self._errors)[-6:]).strip()
             message: str = f"Claude Code exited (code {code})."
             self.transcript.add_notice(message + ("\n" + details if details else ""), error=True)

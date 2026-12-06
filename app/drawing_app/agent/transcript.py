@@ -1,8 +1,9 @@
-"""Chat transcript built from Claude Code's stream-json events.
+"""Chat transcript: what the user and the assistant said, the tools it ran, and what it asked to do.
 
-The CLI emits partial `stream_event` deltas while a reply is generated, then one `assistant` event per
-completed content block, and `user` events carrying tool results. Streamed text is shown as it arrives
-and replaced by the final block text, matched by message id and order.
+Claude Code's stream-json events are placed by apply(): the CLI emits partial `stream_event` deltas while a
+reply is generated, then one `assistant` event per completed content block, and `user` events carrying tool
+results. Streamed text is shown as it arrives and replaced by the final block text, matched by message id and
+order. The other assistants add their text and tool calls themselves, with add_text() and tool().
 """
 
 from __future__ import annotations
@@ -14,7 +15,8 @@ from typing import Literal, TypeAlias
 
 JsonObject: TypeAlias = dict[str, object]
 ToolStatus: TypeAlias = Literal["running", "done", "error", "stopped"]
-ApprovalStatus: TypeAlias = Literal["pending", "allowed", "denied", "cancelled"]
+# "always" is allowed for the rest of the chat.
+ApprovalStatus: TypeAlias = Literal["pending", "allowed", "always", "denied", "cancelled"]
 
 
 def mapping(value: object) -> JsonObject:
@@ -61,7 +63,7 @@ class ToolCall(Entry):
 
 @dataclass
 class Approval(Entry):
-    """A permission prompt from Claude Code, answered from the chat panel."""
+    """A permission prompt from the assistant, answered from the chat panel."""
 
     request_id: str
     tool_name: str
@@ -96,7 +98,7 @@ class Transcript:
 
     def __init__(self) -> None:
         self.entries: list[Entry] = []
-        # Claude is reasoning before its next visible block.
+        # The assistant is reasoning before its next visible block.
         self.thinking: bool = False
         self._next_id: int = 1
         self._message: str = ""
@@ -115,6 +117,13 @@ class Transcript:
     def add_user(self, message: str, attachments: Sequence[str] = ()) -> UserMessage:
         entry: UserMessage = UserMessage(self._id(), message, list(attachments))
         self.entries.append(entry)
+        return entry
+
+    def add_text(self, value: str = "", streaming: bool = True) -> AssistantText:
+        """A piece of the assistant's reply; the caller keeps it to add text as it streams."""
+        entry: AssistantText = AssistantText(self._id(), value, streaming)
+        self.entries.append(entry)
+        self.thinking = False
         return entry
 
     def add_notice(self, message: str, error: bool = False) -> Notice:
@@ -182,7 +191,7 @@ class Transcript:
             elif block_type == "thinking":
                 self.thinking = True
             elif block_type == "tool_use":
-                self._tool(text(block.get("id")), text(block.get("name")))
+                self.tool(text(block.get("id")), text(block.get("name")))
                 self.thinking = False
         elif kind == "content_block_delta":
             delta: JsonObject = mapping(event.get("delta"))
@@ -199,7 +208,8 @@ class Transcript:
         elif kind == "message_stop":
             self.thinking = False
 
-    def _tool(self, tool_id: str, name: str) -> ToolCall:
+    def tool(self, tool_id: str, name: str) -> ToolCall:
+        """The tool call with this id, added to the transcript the first time it is seen."""
         call: ToolCall | None = self._tools.get(tool_id)
         if call is None:
             call = ToolCall(self._id(), tool_id, name)
@@ -227,7 +237,7 @@ class Transcript:
                     self.entries.append(entry)
                     streamed.append(entry)
             elif block_type == "tool_use":
-                call: ToolCall = self._tool(text(data.get("id")), text(data.get("name")))
+                call: ToolCall = self.tool(text(data.get("id")), text(data.get("name")))
                 call.name = text(data.get("name")) or call.name
                 call.input = mapping(data.get("input"))
         self.thinking = False

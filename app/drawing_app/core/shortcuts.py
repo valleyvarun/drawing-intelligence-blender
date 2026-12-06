@@ -158,7 +158,7 @@ COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("option", '("drawing_plane" | "on_object" | "ruler" | ..., True/False)', "Turn a Canvas or view option on/off"),
     ("navigation", '"orbit", "fly", "walk", "next"', "Right-drag navigation mode; next cycles them"),
     ("walk", '("walk_speed", metres/s) / ("eye_level", metres)', "Walk speed / eye height"),
-    ("theme", '"light", "dark"', "Light or dark mode"),
+    ("theme", '"light", "dark", "white"', "Light, dark, or white mode"),
     ("units", '"m", "mm"', "Display units"),
     ("layout_reset", "None", "View > Reset Workspace"),
 )

@@ -52,15 +52,15 @@ Not synced: annotations, text, dimensions, hatches, lights, clipping planes, Gra
 
 ## Sketch here, build in Rhino
 
-The Claude Code chat in Drawing Intelligence can work in Rhino too, through McNeel's own Rhino MCP server. The model goes from Rhino to the drawing through this plug-in; what Claude builds goes into Rhino through the MCP server, and comes back to the drawing with the sync:
+The assistant chat in Drawing Intelligence can work in Rhino too, through McNeel's own Rhino MCP server, with whichever assistant is chosen there (Claude Code, Codex, or Antigravity; the text below says Claude for all three). The model goes from Rhino to the drawing through this plug-in; what Claude builds goes into Rhino through the MCP server, and comes back to the drawing with the sync:
 
 ```
-Rhino ── this plug-in (live sync) ──► Drawing Intelligence ── you sketch ── Claude Code chat
+Rhino ── this plug-in (live sync) ──► Drawing Intelligence ── you sketch ── assistant chat
   ▲                                                                              │
   └──────────── rhino-mcp-router.exe (McNeel's Rhino MCP) ◄──────────────────────┘
 ```
 
-**Set up once.** In Rhino 8, run `PackageManager`, install **Rhino-MCP-Platform**, and restart Rhino. Nothing is set up in Drawing Intelligence: each time a chat starts, the app looks for the package's router under `%APPDATA%\McNeel\Rhinoceros\packages` and gives it to Claude Code as the `rhino` MCP server. The chat's **…** menu then shows **Rhino MCP: connected**; click the line for details. A chat that was open before the package was installed gets it after **+** (new chat).
+**Set up once.** In Rhino 8, run `PackageManager`, install **Rhino-MCP-Platform**, and restart Rhino. Nothing is set up in Drawing Intelligence: each time a chat starts, the app looks for the package's router under `%APPDATA%\McNeel\Rhinoceros\packages` and gives it to the assistant as the `rhino` MCP server. The chat's model menu then shows **Rhino MCP: connected** (with Antigravity, which does not report its servers, **Rhino MCP: installed**); click the line for details. A chat that was open before the package was installed gets it after **New chat**.
 
 **In each Rhino session, start Rhino's MCP server:** run `MCPStart` in Rhino and press Enter to accept the port. Until then the Rhino MCP cannot see that Rhino. The Rhino MCP plug-in also has a **Load MCP server at startup** option, which does this by itself. If you forget, nothing goes wrong: after about 20 seconds (Rhino announces its MCP server every 15), Claude's first Rhino call comes back saying that the MCP server is not running in the Rhino that syncs, and Claude tells you to run `MCPStart`. No other Rhino is used or opened instead.
 
@@ -72,7 +72,7 @@ Rhino ── this plug-in (live sync) ──► Drawing Intelligence ── you 
 
 Claude looks at the viewport, reads the strokes' centre lines as 3D points, and builds clean geometry in Rhino where the sketch is. The sketch is a guide, not a tracing: wobbly lines become straight edges, arcs, and closed profiles. The result appears in the drawing through the sync a moment later, and Claude compares it with the sketch. Your strokes stay.
 
-**Approval.** Reading Rhino (objects, layers, selection, a picture of the viewport) and changing what Rhino shows or selects need no approval. Everything that runs a script or a command in Rhino, opens or saves a file, or edits a Grasshopper canvas shows an approval card with the script; **Always** allows that tool for the rest of the chat.
+**Approval.** Reading Rhino (objects, layers, selection, a picture of the viewport) and changing what Rhino shows or selects need no approval. Everything that runs a script or a command in Rhino, opens or saves a file, or edits a Grasshopper canvas asks first, showing the script; **Allow for chat** allows that tool for the rest of the chat.
 
 **Which Rhino.** While the sync plays, Claude's Rhino tools act on the Rhino that is syncing, however many Rhinos are open: the app knows which Rhino process the sync comes from and sends each call there. On its own, McNeel's router would pick one of the open Rhinos, or open a new, empty Rhino when none has its MCP server running; the app prevents both while a sync is live. Claude can still work in another Rhino when you ask for that. If nothing is syncing and several Rhinos are open, Claude asks which one you mean.
 

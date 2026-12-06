@@ -20,6 +20,7 @@ from .state import (
     PRINTER_LIMITS,
     SKETCH_DETAIL,
     SKETCH_LINE_LIMITS,
+    THEMES,
     TOOLS,
     WALK_LIMITS,
     AppState,
@@ -314,7 +315,8 @@ def _transform(payload: tuple[str, int, float]) -> None:
 def _file_command(command: str) -> None:
     from ..tools.layers import ensure_scene
 
-    if _ACTIVE is not None and _ACTIVE.drawing.is_drawing:
+    if _ACTIVE is not None:
+        # A stroke being drawn is finished, and released glue-gun strokes take their places, first.
         _ACTIVE.drawing.finish(bpy.context)
 
     if command == "new":
@@ -406,18 +408,24 @@ def _create(kind: str) -> None:
 
 
 def _agent_command(payload: tuple[object, ...]) -> None:
-    """Chat panel commands for the Claude Code session."""
+    """Chat panel commands for the chosen assistant's session."""
     from .. import agent
     from ..ui import menus
 
     command: object = payload[0]
     argument: object = payload[1] if len(payload) > 1 else None
     if command == "send" and isinstance(argument, str):
-        agent.session().send(argument)
+        agent.send(argument)
     elif command == "stop":
         agent.session().interrupt()
     elif command == "new":
         agent.new_chat()
+    elif command == "provider" and isinstance(argument, str):
+        agent.choose(argument)
+    elif command == "history":
+        agent.show_history(argument is True if isinstance(argument, bool) else not agent.history_open())
+    elif command == "open" and isinstance(argument, str):
+        agent.open_chat(argument)
     elif command == "model" and isinstance(argument, str):
         agent.set_model(argument)
     elif command == "mode" and isinstance(argument, str):
@@ -432,7 +440,7 @@ def _agent_command(payload: tuple[object, ...]) -> None:
         decision: Literal["allow", "always", "deny"] = cast(Literal["allow", "always", "deny"], payload[2])
         agent.session().answer(str(argument), decision)
     elif command == "locate":
-        menus.locate_claude()
+        menus.locate_assistant()
     elif command == "cli" and isinstance(argument, str):
         agent.set_cli(argument)
     elif command == "upload":
@@ -600,8 +608,13 @@ def dispatch(action: str, payload: object = None) -> None:
             name: str
             enabled: bool
             name, enabled = cast(tuple[str, bool], payload)
-            if name in ("drawing_plane", "on_object", "axes_spokes", "cursor_active", "ruler", "hud"):
+            if name in ("drawing_plane", "on_object", "axes_spokes", "glue_gun", "cursor_active", "ruler", "hud"):
                 setattr(state, name, enabled)
+                if enabled and name in ("axes_spokes", "glue_gun"):
+                    # One drawing method at a time.
+                    setattr(state, "glue_gun" if name == "axes_spokes" else "axes_spokes", False)
+                    if name == "glue_gun":
+                        state.status = "Glue gun: a stroke drawn across two pipes lands on their plane"
                 if name == "cursor_active":
                     state.cursor_placing = enabled and not state.cursor_placed
         elif action == "cursor_place":
@@ -687,7 +700,7 @@ def dispatch(action: str, payload: object = None) -> None:
                 # Round slider drags to readable steps: 0.1 m/s and 1 cm.
                 places: int = 1 if setting == "walk_speed" else 2
                 setattr(state, str(setting), round(max(limits[0], min(limits[1], float(amount))), places))
-        elif action == "theme" and payload in ("light", "dark"):
+        elif action == "theme" and payload in THEMES:
             state.theme = str(payload)
         elif action == "units" and payload in ("m", "mm"):
             state.units = str(payload)
@@ -1023,6 +1036,7 @@ class DRAWING_OT_session(bpy.types.Operator):
             if not limit or now - self.previous_tick >= 1.0 / limit:
                 self.navigation.tick(context, min(0.1, now - self.previous_tick))
                 self.drawing.tick()
+                self.drawing.resolve(context)
                 self.previous_tick = now
                 viewport_area: Any
                 viewport_region: Any

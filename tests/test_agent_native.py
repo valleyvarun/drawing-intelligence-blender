@@ -338,9 +338,9 @@ def main() -> None:
         chosen: str | None = os.environ.get(rhino_mcp.OVERRIDE)
         try:
             os.environ[rhino_mcp.OVERRIDE] = str(router)
-            launch: Launch = agent._launch()
+            launch: Launch = agent._launch("claude")
             os.environ[rhino_mcp.OVERRIDE] = "off"
-            plain: Launch = agent._launch()
+            plain: Launch = agent._launch("claude")
         finally:
             if chosen is None:
                 os.environ.pop(rhino_mcp.OVERRIDE, None)

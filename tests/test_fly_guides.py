@@ -46,9 +46,15 @@ def load_guides() -> ModuleType:
     blender.bpy.app.handlers.persistent.side_effect = persistent
     state: ModuleType = ModuleType("_fly_test.core.state")
     setattr(state, "Vec3", tuple[float, float, float])
-    setattr(state, "get_state", MagicMock(return_value=SimpleNamespace(units="m")))
+    setattr(state, "get_state", MagicMock(return_value=SimpleNamespace(units="m", theme="light")))
+    # The look's colours, and the module that recolours Blender's own interface.
+    core: ModuleType = ModuleType("_fly_test.core")
+    setattr(core, "blender_theme", MagicMock())
+    theme: ModuleType = ModuleType("_fly_test.core.theme")
+    for name in ("Palette", "colors"):
+        setattr(theme, name, MagicMock())
     navigation: ModuleType = ModuleType("_fly_test.viewport.navigation")
-    for name in ("AXIS_COLORS", "GIZMO_CENTER", "AxisHandle", "axis_handles"):
+    for name in ("GIZMO_CENTER", "AxisHandle", "axis_handles"):
         setattr(navigation, name, MagicMock())
     viewport: ModuleType = ModuleType("_fly_test.viewport")
     setattr(viewport, "fills", MagicMock())
@@ -59,7 +65,9 @@ def load_guides() -> ModuleType:
     module: ModuleType = importlib.util.module_from_spec(spec)
     modules: dict[str, ModuleType] = {
         blender.__name__: blender,
+        core.__name__: core,
         state.__name__: state,
+        theme.__name__: theme,
         navigation.__name__: navigation,
         viewport.__name__: viewport,
         spec.name: module,

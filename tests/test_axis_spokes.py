@@ -180,6 +180,14 @@ class AxisSpokeTests(unittest.TestCase):
         live_pipe: ModuleType = ModuleType("_spoke.tools.live_pipe")
         setattr(live_pipe, "LivePipe", MagicMock())
         setattr(live_pipe, "upload_mesh", MagicMock())
+        # The glue gun stays off here: nothing waits for a place.
+        glue: ModuleType = ModuleType("_spoke.tools.glue_gun")
+        gun: MagicMock = MagicMock()
+        gun.return_value.waiting = False
+        setattr(glue, "GlueGun", gun)
+        setattr(glue, "wanted", MagicMock(return_value=False))
+        for name in ("Placed", "Trace"):
+            setattr(glue, name, MagicMock())
         arrays: ModuleType = ModuleType("_spoke.tools.mesh_arrays")
         for name in ("MeshArrays", "mesh_arrays", "pipe_arrays"):
             setattr(arrays, name, MagicMock())
@@ -187,9 +195,10 @@ class AxisSpokeTests(unittest.TestCase):
         setattr(project_module, "persist_scene", MagicMock())
         tools: ModuleType = ModuleType("_spoke.tools")
         setattr(tools, "layers", layers)
+        setattr(tools, "glue_gun", glue)
         modules: dict[str, ModuleType] = {}
         item: ModuleType
-        for item in (state, blender, layers, preview, surface, live_pipe, arrays, tools, project_module):
+        for item in (state, blender, layers, preview, surface, live_pipe, glue, arrays, tools, project_module):
             modules[item.__name__] = item
         self.modules: dict[str, ModuleType] = modules
         with patch.dict(sys.modules, modules):
@@ -356,11 +365,10 @@ class AxisSpokeTests(unittest.TestCase):
         setattr(blender, "Matrix", MagicMock())
         setattr(blender, "gpu", MagicMock())
         setattr(blender, "batch_for_shader", MagicMock())
-        viewport: ModuleType = ModuleType("_spoke.viewport")
-        navigation: ModuleType = ModuleType("_spoke.viewport.navigation")
-        setattr(navigation, "AXIS_COLORS", ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)))
-        self.modules[viewport.__name__] = viewport
-        self.modules[navigation.__name__] = navigation
+        with patch.dict(sys.modules, self.modules):
+            # The spokes take their colours from the app's look.
+            theme: ModuleType = module("_spoke.core.theme", "app/drawing_app/core/theme.py")
+            self.modules[theme.__name__] = theme
         with patch.dict(sys.modules, self.modules):
             preview_module: ModuleType = module("_spoke.tools.preview", "app/drawing_app/tools/preview.py")
         preview: BrushPreview = cast("BrushPreview", preview_module.BrushPreview())

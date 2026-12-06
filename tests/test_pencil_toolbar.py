@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from drawing_app.tools.layers import LayerRow
     from drawing_app.tools.pencil import PencilView
     from drawing_app.ui.overlay import Widget
+    from drawing_app.ui.widgets import MenuRow
     from drawing_app.viewport.keymap import Binding
 
 ROOT: Path = Path(__file__).resolve().parents[1]
@@ -484,11 +485,12 @@ class PencilToolbarTests(unittest.TestCase):
             self.assertEqual(overlay._DRAG.kind, "divider")
             overlay.handle_event(self.bpy.context, event("MOUSEMOVE", "NOTHING", 450))
             self.assertAlmostEqual(self.state.layers_share, 0.5)
-            # Clayers keeps at least 96 units and the chat at least 180.
+            # Clayers keeps at least 96 units and the chat at least 260: its header, some of the
+            # conversation, and the message box.
             overlay.handle_event(self.bpy.context, event("MOUSEMOVE", "NOTHING", 880))
             self.assertAlmostEqual(self.state.layers_share, 96 / 900)
             overlay.handle_event(self.bpy.context, event("MOUSEMOVE", "NOTHING", 5))
-            self.assertAlmostEqual(self.state.layers_share, 0.8)
+            self.assertAlmostEqual(self.state.layers_share, 640 / 900)
             save.assert_not_called()
             overlay.handle_event(self.bpy.context, event("LEFTMOUSE", "RELEASE", 5))
             save.assert_called_once()
@@ -498,20 +500,278 @@ class PencilToolbarTests(unittest.TestCase):
             overlay._layers(self.bpy.context, 600, 900)
             for widget in overlay._CURRENT:
                 if widget.key == "panel_divider":
-                    self.assertAlmostEqual(widget.bounds[1] + 5, 900 - 720)
+                    self.assertAlmostEqual(widget.bounds[1] + 5, 900 - 640)
+
+    def chat_overlay(self) -> tuple[ModuleType, MagicMock, MagicMock]:
+        """The overlay over a stand-in chat panel in a 600 by 900 Clayers area; with it, the panel and its area."""
+        self.load_controller()
+        self.stroke_scene()
+        ui: ModuleType = self.imports["_toolbar.ui"]
+        setattr(ui, "paint", MagicMock())
+        ui.paint.measure.return_value = 0.0
+        # Every second line of a menu row fits on one line.
+        ui.paint.wrap.return_value = [(0, 4)]
+        setattr(ui, "menus", MagicMock())
+        setattr(self.blender_module, "gpu", MagicMock())
+        region: SimpleNamespace = SimpleNamespace(type="WINDOW", x=0, y=0, width=600, height=900)
+        area: MagicMock = MagicMock()
+        area.x = area.y = 0
+        area.width, area.height = 600, 900
+        area.regions = [region]
+        self.bpy.context.window.screen.areas = [area]
+        ui.layout.role.return_value = "layers"
+        # The overlay asks the agent package whether a message can go.
+        package: ModuleType = ModuleType("_toolbar")
+        setattr(package, "__path__", [])
+        agent: ModuleType = ModuleType("_toolbar.agent")
+        self.chat_session: SimpleNamespace = SimpleNamespace(status="idle", attachments=[])
+        setattr(agent, "provider", MagicMock(return_value="codex"))
+        setattr(agent, "session", MagicMock(return_value=self.chat_session))
+        setattr(package, "agent", agent)
+        self.imports[package.__name__] = package
+        self.imports[agent.__name__] = agent
+        with patch.dict(sys.modules, self.imports):
+            overlay: ModuleType = module("_toolbar.ui.overlay", "app/drawing_app/ui/overlay.py")
+        panel: MagicMock = cast(MagicMock, overlay._CHAT)
+        panel.bounds = (5.0, 5.0, 590.0, 588.0)
+        panel.draft = ""
+        setattr(overlay, "_AREA", int(area.as_pointer()))
+        return overlay, panel, area
+
+    def chat_draw(self, overlay: ModuleType, area: MagicMock) -> dict[str, Widget]:
+        """Draw the Clayers area with its open menu, as the overlay's draw handler does; its widgets by key."""
+        overlay._CURRENT.clear()
+        with patch.dict(sys.modules, self.imports):
+            overlay._layers(self.bpy.context, 600, 900)
+            overlay._popup(600, 900)
+        overlay._WIDGETS[int(area.as_pointer())] = list(overlay._CURRENT)
+        found: dict[str, Widget] = {}
+        widget: Widget
+        for widget in overlay._CURRENT:
+            found[widget.key] = widget
+        return found
+
+    @staticmethod
+    def chat_event(kind: str, x: float, y: float, value: str = "PRESS", shift: bool = False) -> SimpleNamespace:
+        return SimpleNamespace(type=kind, value=value, mouse_x=x, mouse_y=y, shift=shift, ctrl=False, unicode="")
+
+    def test_a_chat_menu_opens_over_its_button_scrolls_and_sends_its_choice(self) -> None:
+        overlay: ModuleType
+        panel: MagicMock
+        area: MagicMock
+        overlay, panel, area = self.chat_overlay()
+        widgets: ModuleType = self.imports["_toolbar.ui.widgets"]
+        row_type: Callable[..., MenuRow] = widgets.MenuRow
+        rows: list[MenuRow] = [row_type("Model", kind="heading")]
+        number: int
+        for number in range(20):
+            rows.append(row_type(f"Model {number}", "agent", ("model", f"m{number}"), "Fast", number == 0))
+        rows.append(row_type(kind="separator"))
+        rows.append(row_type("ada@example.com", detail="Pro", icon="person", enabled=False))
+        rows.append(row_type("Sign out", "agent", ("sign_out",)))
+        panel.menu.return_value = rows
+        mode: Widget = widgets.Widget("chat_menu_mode", (200.0, 26.0, 90.0, 30.0), "chat", ("menu", "mode"))
+        model: Widget = widgets.Widget("chat_menu_model", (300.0, 26.0, 80.0, 30.0), "chat", ("menu", "model"))
+        panel.draw.return_value = [mode, model]
+        sent: list[tuple[str, object]] = []
+
+        def dispatch(action: str, payload: object) -> None:
+            sent.append((action, payload))
+
+        setattr(overlay, "_DISPATCH", dispatch)
+        event: Callable[..., SimpleNamespace] = self.chat_event
+        with patch.dict(sys.modules, self.imports):
+            self.chat_draw(overlay, area)
+            self.assertTrue(overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 340, 40)))
+            panel.menu.assert_called_with("model")
+            # The model's menu hangs from its button's right edge, a little above it.
+            self.assertEqual(
+                (overlay._POPUP.key, overlay._POPUP.right, overlay._POPUP.x, overlay._POPUP.bottom),
+                ("chat_menu_model", True, 384.0, 66.0),
+            )
+            found: dict[str, Widget] = self.chat_draw(overlay, area)
+            self.assertEqual(panel.opened, "model")
+            body: Widget = found["popup_body"]
+            self.assertEqual((body.kind, body.bounds), ("menu_body", (134.0, 66.0, 250.0, 828.0)))
+            self.assertEqual(overlay._MENU, body.bounds)
+            # Taller than the panel, it scrolls: 24 + 20 * 48 + 9 + 48 + 32 + 10 high in 828.
+            self.assertEqual(overlay._MENU_LIMIT, 1083.0 - 828.0)
+            first: Widget = found["popup_1"]
+            self.assertEqual((first.kind, first.action, first.payload), ("menu", "agent", ("model", "m0")))
+            self.assertEqual(first.bounds, (139.0, 66.0 + 828.0 - 5 - 24 - 48, 240.0, 48.0))
+            # Headings, lines, and rows that are off cannot be pressed; rows below the menu's edge are not there.
+            self.assertNotIn("popup_0", found)
+            self.assertNotIn("popup_22", found)
+            self.assertNotIn("popup_23", found)
+            # The wheel moves it; it stops at its ends.
+            self.assertTrue(overlay.handle_event(self.bpy.context, event("WHEELDOWNMOUSE", 300, 400)))
+            self.assertEqual(overlay._POPUP.scroll, 42.0)
+            _step: int
+            for _step in range(10):
+                overlay.handle_event(self.bpy.context, event("WHEELDOWNMOUSE", 300, 400))
+            self.assertEqual(overlay._POPUP.scroll, 255.0)
+            panel.scroll.assert_not_called()
+            found = self.chat_draw(overlay, area)
+            # At its end the last rows show: the account cannot be pressed, signing out can.
+            self.assertNotIn("popup_22", found)
+            last: Widget = found["popup_23"]
+            self.assertEqual((last.action, last.payload), ("agent", ("sign_out",)))
+            self.assertEqual(last.bounds, (139.0, 71.0, 240.0, 32.0))
+            # A press on the account's row, which is off, changes nothing and leaves the menu open.
+            self.assertTrue(overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 300, 71 + 32 + 20)))
+            self.assertIsNotNone(overlay._POPUP)
+            self.assertEqual(sent, [])
+            for _step in range(10):
+                overlay.handle_event(self.bpy.context, event("WHEELUPMOUSE", 300, 400))
+            self.assertEqual(overlay._POPUP.scroll, 0.0)
+            found = self.chat_draw(overlay, area)
+            # A press on the heading does nothing either; a press on a row sends its choice and closes the menu.
+            self.assertTrue(overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 300, 66 + 828 - 15)))
+            self.assertIsNotNone(overlay._POPUP)
+            second: Widget = found["popup_2"]
+            self.assertTrue(
+                overlay.handle_event(self.bpy.context, event("LEFTMOUSE", second.bounds[0] + 5, second.bounds[1] + 5))
+            )
+            self.assertEqual(sent, [("agent", ("model", "m1"))])
+            self.assertIsNone(overlay._POPUP)
+            found = self.chat_draw(overlay, area)
+            self.assertEqual(panel.opened, "")
+            self.assertNotIn("popup_body", found)
+            # With one menu open, a press on the other's button goes straight to that one.
+            overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 340, 40))
+            self.chat_draw(overlay, area)
+            self.assertTrue(overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 240, 40)))
+            self.assertEqual(
+                (overlay._POPUP.key, overlay._POPUP.right, overlay._POPUP.x), ("chat_menu_mode", False, 196.0)
+            )
+            found = self.chat_draw(overlay, area)
+            self.assertEqual(panel.opened, "mode")
+            self.assertEqual(found["popup_body"].bounds[0], 196.0)
+            # A press on its own button closes it, and so does a press anywhere else; neither sends anything.
+            self.assertTrue(overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 240, 40)))
+            self.assertIsNone(overlay._POPUP)
+            overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 240, 40))
+            self.chat_draw(overlay, area)
+            self.assertIsNotNone(overlay._POPUP)
+            self.assertTrue(overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 20, 20)))
+            self.assertIsNone(overlay._POPUP)
+            self.assertEqual(sent, [("agent", ("model", "m1"))])
+            # A menu with nothing left to show closes itself.
+            overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 340, 40))
+            panel.menu.return_value = []
+            self.chat_draw(overlay, area)
+            self.assertIsNone(overlay._POPUP)
+
+    def test_the_chat_box_sends_on_enter_and_the_panel_handles_its_own_commands(self) -> None:
+        overlay: ModuleType
+        panel: MagicMock
+        area: MagicMock
+        overlay, panel, area = self.chat_overlay()
+        widgets: ModuleType = self.imports["_toolbar.ui.widgets"]
+        box: Widget = widgets.Widget("chat_input", (20.0, 60.0, 560.0, 50.0), "agent", "", kind="chat")
+        panel.draw.return_value = [box]
+        panel.caret_at.return_value = 3
+        panel.caret_moved.return_value = 1
+        panel.take_draft.return_value = "  draw a roof "
+        sent: list[tuple[str, object]] = []
+
+        def dispatch(action: str, payload: object) -> None:
+            sent.append((action, payload))
+
+        setattr(overlay, "_DISPATCH", dispatch)
+        event: Callable[..., SimpleNamespace] = self.chat_event
+
+        def key(kind: str, character: str = "", shift: bool = False) -> bool:
+            pressed: SimpleNamespace = event(kind, 100, 80, shift=shift)
+            pressed.unicode = character
+            return bool(overlay.handle_event(self.bpy.context, pressed))
+
+        with patch.dict(sys.modules, self.imports):
+            self.chat_draw(overlay, area)
+            panel.draft = "abcdef"
+            # A click in the box puts the caret where the panel says the click was.
+            self.assertTrue(overlay.handle_event(self.bpy.context, event("LEFTMOUSE", 100, 80)))
+            panel.caret_at.assert_called_once_with("abcdef", 100.0, 80.0)
+            self.assertEqual((overlay._EDIT.text, overlay._EDIT.caret, overlay._EDIT.selected), ("abcdef", 3, False))
+            self.assertTrue(key("X", "x"))
+            self.assertEqual((overlay._EDIT.text, overlay._EDIT.caret, panel.draft), ("abcxdef", 4, "abcxdef"))
+            # Shift+Enter starts a new line; Up and Down ask the panel where the caret goes; Tab does nothing.
+            self.assertTrue(key("RET", shift=True))
+            self.assertEqual((overlay._EDIT.text, overlay._EDIT.caret), ("abcx\ndef", 5))
+            self.assertTrue(key("UP_ARROW"))
+            panel.caret_moved.assert_called_once_with("abcx\ndef", 5, -1)
+            self.assertEqual(overlay._EDIT.caret, 1)
+            self.assertTrue(key("TAB"))
+            self.assertEqual(overlay._EDIT.text, "abcx\ndef")
+            # While the assistant works, Enter keeps the message in the box.
+            self.chat_session.status = "working"
+            self.assertTrue(key("RET"))
+            self.assertEqual((sent, overlay._EDIT.text, panel.draft), ([], "abcx\ndef", "abcx\ndef"))
+            # Once it is idle, Enter sends what the panel hands over, and the box empties but stays in use.
+            self.chat_session.status = "idle"
+            self.assertTrue(key("RET"))
+            self.assertEqual(sent, [("agent", ("send", "draw a roof"))])
+            self.assertEqual((overlay._EDIT.text, overlay._EDIT.caret), ("", 0))
+            # Nothing typed and nothing attached: nothing goes. Something attached goes on its own.
+            panel.draft = ""
+            panel.take_draft.return_value = ""
+            self.assertTrue(key("RET"))
+            self.assertEqual(len(sent), 1)
+            self.chat_session.attachments = [object()]
+            self.assertTrue(key("RET"))
+            self.assertEqual(sent[1:], [("agent", ("send", ""))])
+            # Esc leaves the box and keeps what was typed as the unsent message.
+            self.assertTrue(key("Y", "y"))
+            self.assertTrue(key("ESC"))
+            self.assertIsNone(overlay._EDIT)
+            self.assertEqual(panel.draft, "y")
+
+            # What the panel handles itself: folding steps, copying, rating, showing a question whole, and links.
+            def command(payload: tuple[object, ...]) -> None:
+                pressed: Widget = widgets.Widget("chat_x", (0.0, 0.0, 1.0, 1.0), "chat", payload)
+                overlay._chat_command(self.bpy.context, pressed, 1)
+
+            command(("fold", "s2", True))
+            panel.fold.assert_called_once_with("s2", True)
+            command(("copy", "a1", "The roof is two pipes."))
+            self.assertEqual(self.bpy.context.window_manager.clipboard, "The roof is two pipes.")
+            panel.copied.assert_called_once_with("a1")
+            command(("rate", "a1", "up"))
+            panel.rate.assert_called_once_with("a1", "up")
+            command(("ask", 5))
+            panel.show_ask.assert_called_once_with(5)
+            # Only web addresses open in the browser.
+            command(("link", "https://example.com/guide"))
+            self.bpy.ops.wm.url_open.assert_called_once_with(url="https://example.com/guide")
+            command(("link", "file:///C:/Windows/System32/calc.exe"))
+            command(("link", "javascript:alert(1)"))
+            self.bpy.ops.wm.url_open.assert_called_once()
+            # The send button does what Enter does.
+            panel.draft = "one more"
+            panel.take_draft.return_value = "one more"
+            command(("send",))
+            self.assertEqual(sent[2:], [("agent", ("send", "one more"))])
 
     def test_chat_and_panel_preferences_are_restored_and_checked(self) -> None:
         state: ModuleType = self.state_module
         saved: dict[str, object] = {
+            "agent_provider": "codex",
             "agent_model": "sonnet",
             "agent_mode": "acceptEdits",
             "agent_effort": "xhigh",
+            "codex_model": "gpt-5.1-codex",
+            "antigravity_model": "opus[1m]",
+            "antigravity_cli": "C:/Tools/agy.exe",
             "layers_share": 0.4,
         }
         rejected: dict[str, object] = {
+            "agent_provider": "someone-else",
             "agent_model": "opus; rm -rf",
             "agent_mode": 3,
-            "agent_effort": "x" * 80,
+            "agent_effort": "x" * 200,
+            "codex_model": "--dangerously-skip",
+            "antigravity_model": "a&b",
+            "antigravity_cli": 7,
             "layers_share": 2,
         }
         with (
@@ -526,9 +786,26 @@ class PencilToolbarTests(unittest.TestCase):
                 self.state.layers_share,
             )
             self.assertEqual(values, ("sonnet", "acceptEdits", "xhigh", 0.4))
+            # Each assistant keeps its own choices, with the names its program gives them.
+            others: tuple[str, ...] = (
+                self.state.agent_provider,
+                self.state.codex_model,
+                self.state.antigravity_model,
+                self.state.antigravity_cli,
+            )
+            self.assertEqual(others, ("codex", "gpt-5.1-codex", "opus[1m]", "C:/Tools/agy.exe"))
             state.load_preferences()
             values = (self.state.agent_model, self.state.agent_mode, self.state.agent_effort, self.state.layers_share)
             self.assertEqual(values, ("sonnet", "acceptEdits", "xhigh", 0.4))
+            self.assertEqual(
+                (
+                    self.state.agent_provider,
+                    self.state.codex_model,
+                    self.state.antigravity_model,
+                    self.state.antigravity_cli,
+                ),
+                others,
+            )
 
     def test_clayers_rejects_stale_or_locked_stroke_rows(self) -> None:
         self.load_controller()
@@ -1321,6 +1598,39 @@ class PencilToolbarTests(unittest.TestCase):
             self.assertIn(f"tool_{tool}_hex", widgets, tool)
             # Sketch Mesh names its own colour, which it also shows while its brush is down.
             self.assertEqual(widgets[f"tool_{tool}_hex"].prefix, ("sketch",) if tool == "sketch" else ("tool",))
+
+    def test_glue_gun_is_a_pipe_method_and_one_method_is_on_at_a_time(self) -> None:
+        widgets: dict[str, Widget] = self.toolbox_widgets("pipe", 220)
+        self.assertEqual((widgets["glue_gun"].action, widgets["glue_gun"].payload), ("option", ("glue_gun", True)))
+        self.assertEqual(widgets["glue_gun"].tooltip, "Glue gun")
+        # Listed under Axes spokes, in the same column.
+        self.assertEqual(widgets["glue_gun"].bounds[0], widgets["axes_spokes"].bounds[0])
+        self.assertEqual(widgets["glue_gun"].bounds[1], widgets["axes_spokes"].bounds[1] - 28)
+        # 3D Paint and Sketch Mesh have Axes spokes only.
+        tool: Tool
+        for tool in ("paint", "sketch"):
+            widgets = self.toolbox_widgets(tool, 220)
+            self.assertIn("axes_spokes", widgets, tool)
+            self.assertNotIn("glue_gun", widgets, tool)
+        controller: ModuleType = self.load_controller()
+        self.state.tool = "pipe"
+        with patch.dict(sys.modules, self.imports):
+            controller.dispatch("option", ("glue_gun", True))
+            self.assertEqual((self.state.glue_gun, self.state.axes_spokes), (True, False))
+            self.assertIn("Glue gun", self.state.status)
+            controller.dispatch("option", ("axes_spokes", True))
+            self.assertEqual((self.state.glue_gun, self.state.axes_spokes), (False, True))
+            controller.dispatch("option", ("glue_gun", True))
+            self.assertEqual((self.state.glue_gun, self.state.axes_spokes), (True, False))
+            # Turning a method off leaves the other as it was.
+            controller.dispatch("option", ("glue_gun", False))
+            self.assertEqual((self.state.glue_gun, self.state.axes_spokes), (False, False))
+        widgets = self.toolbox_widgets("pipe", 220)
+        self.assertEqual(widgets["glue_gun"].payload, ("glue_gun", True))
+        self.state.glue_gun = True
+        widgets = self.toolbox_widgets("pipe", 220)
+        self.assertEqual(widgets["glue_gun"].payload, ("glue_gun", False))
+        self.state.glue_gun = False
 
     def test_printer_settings_send_nozzle_flow_and_drop(self) -> None:
         widgets: dict[str, Widget] = self.toolbox_widgets("select", 220)

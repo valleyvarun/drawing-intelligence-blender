@@ -12,6 +12,7 @@ from ..core.blender import bpy, gpu
 from ..core.state import (
     EXTRUDER_LIMITS,
     NOZZLE_LIMITS,
+    PRESET_COLORS,
     PRINTER_LIMITS,
     SKETCH_DETAIL,
     SKETCH_LINE_LIMITS,
@@ -28,7 +29,7 @@ from ..core.state import (
     srgb_to_linear,
 )
 from . import chat, layout, menus, paint
-from .widgets import Edit, MenuItem, Popup, PopupSlider, Question, Rect, Widget, hit
+from .widgets import Edit, MenuItem, MenuRow, Popup, PopupSlider, Question, Rect, Widget, hit
 
 __all__: list[str] = ["Edit", "MenuItem", "Popup", "Rect", "Widget"]
 
@@ -41,9 +42,15 @@ _COLLAPSED: set[str] = set()
 _SELECTED_LAYER: str = ""
 # A Clayers row to bring into view the next time the list is drawn, such as a group just made.
 _REVEAL: str = ""
-# The Claude Code chat below the layers list, and the smallest Clayers and chat heights in UI units.
+# The agent chat below the layers list, and the smallest Clayers and chat heights in UI units.
 _CHAT: chat.ChatPanel = chat.ChatPanel()
-PANEL_MINIMUMS: tuple[float, float] = (96.0, 180.0)
+PANEL_MINIMUMS: tuple[float, float] = (96.0, 260.0)
+# Keys of the chat's own menus start with this; the rest names the menu.
+CHAT_MENU: str = "chat_menu_"
+MENU_WIDTH: float = 250.0
+# Where the open chat menu was last drawn, and how far it can scroll.
+_MENU: Rect = (0.0, 0.0, 0.0, 0.0)
+_MENU_LIMIT: float = 0.0
 _EDIT: Edit | None = None
 _DRAG: Widget | None = None
 _DRAG_ORIGIN: float = 0.0
@@ -107,25 +114,29 @@ def _button(
     dropdown: bool = False,
 ) -> None:
     hovered: bool = _HOVER[0] == _AREA and _hit((x, y, w, height), _HOVER[1], _HOVER[2])
-    background: paint.Color = paint.SELECTED if selected else ((0.22, 0.22, 0.22, 1) if hovered else paint.BUTTON)
-    paint.rect(x, y, w, height, (0.10, 0.10, 0.10, 1), 5)
-    paint.rect(x + 1, y + 1, w - 2, height - 2, background, 4)
+    look: paint.Palette = paint.colors()
+    background: paint.Color = look.button_selected if selected else (look.button_hover if hovered else look.button)
+    paint.rect(x, y, w, height, look.button_border, 5 + look.round)
+    paint.rect(x + 1, y + 1, w - 2, height - 2, background, 4 + look.round)
     if icon:
-        paint.icon(icon, x + (w - height + 6) / 2, y + 3, height - 6, (0.90, 0.90, 0.90, 1))
+        paint.icon(icon, x + (w - height + 6) / 2, y + 3, height - 6, look.button_icon)
+        if selected and look.mark is not None:
+            # A small dot in the corner marks the chosen tool, or a switch that is on.
+            paint.circle(x + w - 6.5, y + height - 6.5, 2.2, look.mark, True)
     elif dropdown:
         # Square arrow box at the right end, split from the label by a dark divider.
         box: float = height
         box_x: float = x + w - box
-        shade: paint.Color = (0.28, 0.28, 0.28, 1) if hovered else (0.21, 0.21, 0.21, 1)
-        paint.rect(box_x, y + 1, box - 1, height - 2, shade, 4)
+        shade: paint.Color = look.arrow_hover if hovered else look.arrow
+        paint.rect(box_x, y + 1, box - 1, height - 2, shade, 4 + look.round)
         paint.rect(box_x, y + 1, 4, height - 2, shade)
-        paint.rect(box_x, y + 1, 1, height - 2, (0.10, 0.10, 0.10, 1))
+        paint.rect(box_x, y + 1, 1, height - 2, look.button_border)
         # Downward-pointing triangle centred in the box.
         center_x: float = box_x + box * 0.5 + 0.5
         center_y: float = y + height * 0.5
         paint.polygon(
             [(center_x - 4.5, center_y + 2.5), (center_x + 4.5, center_y + 2.5), (center_x, center_y - 3.0)],
-            paint.TEXT,
+            look.text,
         )
         # Label centred in the space left of the box.
         label_width: float = paint.measure(label)
@@ -161,8 +172,9 @@ def _field(
     Compact fields centre their text with less padding and shrink it before truncating.
     """
     focused: bool = _EDIT is not None and _EDIT.widget.key == key
-    paint.rect(x, y, w, 24, paint.SELECTED if focused else (0.11, 0.11, 0.11, 1), 3)
-    paint.rect(x + 1, y + 1, w - 2, 22, paint.FIELD, 2)
+    look: paint.Palette = paint.colors()
+    paint.rect(x, y, w, 24, look.focus if focused else look.field_border, 3 + look.round)
+    paint.rect(x + 1, y + 1, w - 2, 22, look.field, 2 + look.round)
     shown: str = text if text is not None else f"{value:.6g}"
     label: str = _EDIT.text if focused and _EDIT is not None else shown
     padding: float = 2.0 if compact else 6.0
@@ -177,7 +189,7 @@ def _field(
     if focused and _EDIT is not None:
         if _EDIT.selected:
             highlight: float = min(x + w - text_x - 2, paint.measure(label, size) + 4)
-            paint.rect(text_x - 2, y + 3, highlight, 18, (0.25, 0.45, 0.65, 0.45))
+            paint.rect(text_x - 2, y + 3, highlight, 18, look.selection)
         else:
             cursor_x: float = min(x + w - 5, text_x + paint.measure(label[: _EDIT.caret], size))
             paint.line([(cursor_x, y + 4), (cursor_x, y + 20)])
@@ -199,10 +211,16 @@ def _field(
 
 
 def _checkbox(key: str, label: str, x: float, y: float, value: bool, action: str, payload: object) -> None:
-    paint.rect(x, y + 3, 16, 16, (0.72, 0.72, 0.72, 1), 3)
+    look: paint.Palette = paint.colors()
+    paint.rect(x, y + 3, 16, 16, look.check_edge, 3)
+    paint.rect(x + 1.5, y + 4.5, 13, 13, look.check_box, 2)
     if value:
-        paint.rect(x + 2, y + 5, 12, 12, paint.SELECTED, 2)
-        paint.line([(x + 4, y + 10), (x + 7, y + 7), (x + 13, y + 14)], (1, 1, 1, 1), 1.5)
+        paint.rect(x + 2, y + 5, 12, 12, look.check_fill, 2)
+        tick: list[paint.Point] = [(x + 4, y + 10), (x + 7, y + 7), (x + 13, y + 14)]
+        if look.hand_tick:
+            # Drawn by hand: the tick's long stroke leaves the box at its upper right.
+            tick = [(x + 3.5, y + 11.5), (x + 7.5, y + 7), (x + 17.5, y + 19.5)]
+        paint.line(tick, look.check_mark, look.check_width)
     paint.text(label, x + 24, y + 6)
     _CURRENT.append(Widget(key, (x, y, max(24.0, paint.measure(label) + 28), 24), action, payload, tooltip=label))
 
@@ -228,7 +246,7 @@ def _xyz(
     factor: float
     step: float
     factor, step = _units() if kind == "location" else (1.0, 1.0 if kind == "rotation" else 0.1)
-    colors: tuple[paint.Color, ...] = ((0.9, 0.36, 0.36, 1), (0.36, 0.85, 0.4, 1), (0.32, 0.55, 0.92, 1))
+    colors: tuple[paint.Color, ...] = paint.colors().axis_text
     axis: int
     name: str
     for axis, name in enumerate(("X", "Y", "Z")):
@@ -328,10 +346,11 @@ def _slider(
     )
     left: float = x + 55
     width: float = max(30, w - (86 if pressure else 58))
-    paint.rect(left, y + 9, width, 6, (0.12, 0.12, 0.12, 1), 3)
+    look: paint.Palette = paint.colors()
+    paint.rect(left, y + 9, width, 6, look.slider_track, 3)
     fraction: float = slider_fraction(value, minimum, maximum, log)
-    paint.rect(left, y + 9, max(1, width * fraction), 6, (0.39, 0.46, 0.53, 1), 3)
-    paint.circle(left + width * fraction, y + 12, 6, (0.70, 0.73, 0.76, 1), True)
+    paint.rect(left, y + 9, max(1, width * fraction), 6, look.slider_fill, 3)
+    paint.circle(left + width * fraction, y + 12, 6, look.slider_knob, True)
     _CURRENT.append(
         Widget(
             "slider_" + name,
@@ -365,16 +384,6 @@ def _slider(
     return y - 24
 
 
-SWATCHES: tuple[tuple[float, float, float], ...] = (
-    (0.015, 0.015, 0.015),
-    (0.8, 0.8, 0.8),
-    (0.65, 0.06, 0.04),
-    (0.05, 0.32, 0.7),
-    (0.06, 0.45, 0.13),
-    (0.65, 0.36, 0.015),
-)
-
-
 def _same_color(a: Vec3, b: Vec3) -> bool:
     return max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2])) < 1e-4
 
@@ -382,7 +391,10 @@ def _same_color(a: Vec3, b: Vec3) -> bool:
 def _swatches(
     x: float, y: float, width: float, colors: tuple[Vec3, ...], current: Vec3, tooltip: str, target: str = "tool"
 ) -> float:
-    """Preset colours for the active tool, or the tool named by `target`; the current one is outlined."""
+    """Preset colours for the active tool, or the tool named by `target`; the current one is outlined.
+
+    The presets are shades of the default violet, dark to light.
+    """
     count: int = len(colors)
     index: int
     color: Vec3
@@ -390,7 +402,7 @@ def _swatches(
         sw: float = width / count - 3
         left: float = x + index * (width / count)
         if _same_color(color, current):
-            paint.rect(left - 2, y - 2, sw + 4, 26, paint.SELECTED, 4)
+            paint.rect(left - 2, y - 2, sw + 4, 26, paint.colors().focus, 4)
         paint.rect(left, y, sw, 22, (*linear_to_srgb(color), 1), 3)
         _CURRENT.append(
             Widget(f"tool_color_preset_{index}", (left, y, sw, 22), "color", (target, "rgb", color), tooltip=tooltip)
@@ -433,6 +445,7 @@ def _color_picker(cache: str, target: str, color: Vec3, x: float, y: float, w: f
     top: float = y + 24.0
     bottom: float = top - height
     pure: tuple[float, float, float] = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+    look: paint.Palette = paint.colors()
     # white-to-hue across, then black rising from the bottom
     paint.gradient(
         [(x, bottom), (x + size, bottom), (x + size, top), (x, top)],
@@ -462,7 +475,7 @@ def _color_picker(cache: str, target: str, color: Vec3, x: float, y: float, w: f
         )
     # arrow beside the bar at the current hue
     hue_y: float = bottom + hue * height
-    paint.polygon([(bar_x + bar + 1, hue_y), (bar_x + bar + 7, hue_y + 5), (bar_x + bar + 7, hue_y - 5)], paint.TEXT)
+    paint.polygon([(bar_x + bar + 1, hue_y), (bar_x + bar + 7, hue_y + 5), (bar_x + bar + 7, hue_y - 5)], look.text)
     paint.rect(bar_x, hue_y - 0.75, bar, 1.5, (1, 1, 1, 0.9))
     strip: Rect = (bar_x, bottom, bar + 8, height)
     _CURRENT.append(Widget(f"{cache}_hue", strip, "color", cache, kind="color_hue", prefix=(target,), tooltip=tooltip))
@@ -470,9 +483,9 @@ def _color_picker(cache: str, target: str, color: Vec3, x: float, y: float, w: f
     # --- 2) COLOUR CHIP AND HEX FIELD ---
 
     y = bottom - 32
-    paint.rect(x, y, 24, 24, (0.10, 0.10, 0.10, 1), 4)
+    paint.rect(x, y, 24, 24, look.button_border, 4)
     paint.rect(x + 2, y + 2, 20, 20, (*srgb, 1), 3)
-    paint.text("#", x + 32, y + 6, color=paint.MUTED)
+    paint.text("#", x + 32, y + 6, color=paint.colors().muted)
     hex_text: str = color_hex(color)
     _field(f"{cache}_hex", x + 44, y, w - 44, 0.0, "color", (target,), tooltip="Hex color (sRGB)", text=hex_text)
 
@@ -489,7 +502,7 @@ def _color_picker(cache: str, target: str, color: Vec3, x: float, y: float, w: f
     channel: int
     for channel in range(3):
         left: float = x + channel * (label_width + width + gap)
-        paint.text("RGB"[channel], left, y + 6, color=paint.MUTED)
+        paint.text("RGB"[channel], left, y + 6, color=paint.colors().muted)
         _field(
             f"{cache}_channel_{channel}",
             left + label_width,
@@ -515,7 +528,7 @@ def _pencil(context: Any, x: float, y: float, width: float) -> float:
     paint.text("Grease Pencil settings", x, y)
     y -= 31
     if view is None:
-        paint.text(get_state().status or "Draw mode is unavailable", x, y, color=paint.MUTED, max_width=width)
+        paint.text(get_state().status or "Draw mode is unavailable", x, y, color=paint.colors().muted, max_width=width)
         return y - 28
     if pencil.is_shape(view.tool):
         # One Shape tool; choosing a shape switches Blender's primitive tool.
@@ -593,11 +606,7 @@ def _pencil(context: Any, x: float, y: float, width: float) -> float:
         paint.text("Color", x, y)
         y -= 31
         y = _color_picker("tool_grease", "tool", tool_color, x, y, width, "Color for Grease Pencil tools only")
-        presets: list[Vec3] = []
-        preset: tuple[str, Vec3]
-        for preset in pencil.COLORS:
-            presets.append(preset[1])
-        y = _swatches(x, y, width, tuple(presets), tool_color, "Preset color for Grease Pencil tools")
+        y = _swatches(x, y, width, PRESET_COLORS, tool_color, "Preset color for Grease Pencil tools")
     if view.tool in pencil.DRAW_TOOLS:
         _checkbox(
             "pencil_stabilize", "Stabilize stroke", x, y, view.stabilize, "pencil", ("stabilize", not view.stabilize)
@@ -619,7 +628,7 @@ def _pencil(context: Any, x: float, y: float, width: float) -> float:
     _button("pencil_plane", pencil.plane_text(view.plane), x, y, width, "popup", planes, dropdown=True)
     y -= 30
     if view.canvas:
-        paint.text("Canvas: " + view.canvas, x, y, 11, color=paint.MUTED, max_width=width)
+        paint.text("Canvas: " + view.canvas, x, y, 11, color=paint.colors().muted, max_width=width)
         y -= 22
     return y
 
@@ -698,7 +707,7 @@ def _printer(state: AppState, x: float, y: float, width: float) -> float:
     paint.text("Color", x, y)
     y -= 31
     y = _color_picker("tool_printer", "tool", brush.color, x, y, width, "Color for this tool only")
-    return _swatches(x, y, width, SWATCHES, brush.color, "Preset color for this tool")
+    return _swatches(x, y, width, PRESET_COLORS, brush.color, "Preset color for this tool")
 
 
 def _extruder(state: AppState, x: float, y: float, width: float) -> float:
@@ -755,7 +764,7 @@ def _extruder(state: AppState, x: float, y: float, width: float) -> float:
     paint.text("Color", x, y)
     y -= 31
     y = _color_picker("tool_extruder", "tool", brush.color, x, y, width, "Color for this tool only")
-    return _swatches(x, y, width, SWATCHES, brush.color, "Preset color for this tool")
+    return _swatches(x, y, width, PRESET_COLORS, brush.color, "Preset color for this tool")
 
 
 def _sketch_modes(state: AppState, x: float, y: float, columns: int) -> float:
@@ -840,7 +849,7 @@ def _sketch(context: Any, state: AppState, x: float, y: float, width: float) -> 
     )
     hint: str
     for hint in hints:
-        paint.text(hint, x, y, 11, color=paint.MUTED, max_width=width)
+        paint.text(hint, x, y, 11, color=paint.colors().muted, max_width=width)
         y -= 16
     y -= 10
     y = _slider(
@@ -944,15 +953,15 @@ def _sketch(context: Any, state: AppState, x: float, y: float, width: float) -> 
         )
         y -= 30
     else:
-        paint.text("Draw the surface's lines,", x, y, 11, color=paint.MUTED, max_width=width)
+        paint.text("Draw the surface's lines,", x, y, 11, color=paint.colors().muted, max_width=width)
         y -= 16
-        paint.text("then press Enter.", x, y, 11, color=paint.MUTED, max_width=width)
+        paint.text("then press Enter.", x, y, 11, color=paint.colors().muted, max_width=width)
         y -= 26
     # The lines' and the mesh's colour.
     paint.text("Color", x, y)
     y -= 31
     y = _color_picker("tool_sketch", "sketch", brush.color, x, y, width, "Color for this tool only")
-    y = _swatches(x, y, width, SWATCHES, brush.color, "Preset color for this tool", "sketch")
+    y = _swatches(x, y, width, PRESET_COLORS, brush.color, "Preset color for this tool", "sketch")
     paint.text("Method", x, y)
     y -= 30
     _checkbox("axes_spokes", "Axes spokes", x, y, state.axes_spokes, "option", ("axes_spokes", not state.axes_spokes))
@@ -972,7 +981,7 @@ def _transform_fields(context: Any, state: AppState, x: float, y: float, width: 
         paint.text("Esc: finish transforming", x, y, 11, max_width=width)
         return y
     if obj is None or not obj.select_get():
-        paint.text("Select an object", x, y, color=paint.MUTED, max_width=width)
+        paint.text("Select an object", x, y, color=paint.colors().muted, max_width=width)
         return y
     kind: str = {"move": "location", "rotate": "rotation", "scale": "scale"}[state.tool]
     vector: Any = obj.rotation_euler if state.tool == "rotate" else getattr(obj, kind)
@@ -1011,7 +1020,7 @@ def _toolbox(context: Any, w: float, h: float) -> None:
         _SCROLL["toolbox"] = 0.0
         _TOOLBOX_SELECTION = selection
     unit_scale: float = float(context.scene.unit_settings.scale_length)
-    paint.rect(0, 0, w, h, paint.PANEL)
+    paint.rect(0, 0, w, h, paint.colors().panel)
     y: float = h - 28 + _SCROLL["toolbox"]
     x: float = 10.0
     width: float = w - 20
@@ -1201,13 +1210,22 @@ def _toolbox(context: Any, w: float, h: float) -> None:
         paint.text("Color", x, y)
         y -= 31
         y = _color_picker("tool_" + state.tool, "tool", brush.color, x, y, width, "Color for this tool only")
-        y = _swatches(x, y, width, SWATCHES, brush.color, "Preset color for this tool")
+        y = _swatches(x, y, width, PRESET_COLORS, brush.color, "Preset color for this tool")
         paint.text("Method", x, y)
         y -= 30
         _checkbox(
             "axes_spokes", "Axes spokes", x, y, state.axes_spokes, "option", ("axes_spokes", not state.axes_spokes)
         )
         y -= 28
+        if state.tool == "pipe":
+            _checkbox("glue_gun", "Glue gun", x, y, state.glue_gun, "option", ("glue_gun", not state.glue_gun))
+            y -= 28
+            if state.glue_gun:
+                hint: str
+                for hint in ("Draw across two pipes: the", "stroke lands on their plane."):
+                    paint.text(hint, x, y + 6, 11, color=paint.colors().muted, max_width=width)
+                    y -= 16
+                y -= 6
     elif state.tool in ("move", "rotate", "scale"):
         y = _transform_fields(context, state, x, y, width)
     _LIMITS["toolbox"] = max(0.0, h - y + _SCROLL["toolbox"] - h + 15)
@@ -1218,7 +1236,7 @@ def _toolbox(context: Any, w: float, h: float) -> None:
             h - thumb - _SCROLL["toolbox"] / max(1, _LIMITS["toolbox"]) * (h - thumb),
             3,
             thumb,
-            (0.50, 0.50, 0.50, 0.7),
+            paint.colors().scroll,
             1,
         )
 
@@ -1226,7 +1244,7 @@ def _toolbox(context: Any, w: float, h: float) -> None:
 def _selection_outline(x: float, y: float, w: float, h: float) -> None:
     paint.line(
         [(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
-        color=(1.0, 0.45, 0.05, 1.0),
+        color=paint.colors().row_outline,
         width=1.5,
         closed=True,
     )
@@ -1243,9 +1261,10 @@ def _layers(context: Any, w: float, h: float) -> None:
     global _REVEAL
     from ..tools.layers import LayerRow, layer_rows
 
-    paint.rect(0, 0, w, h, paint.PANEL)
+    paint.rect(0, 0, w, h, paint.colors().panel)
+    look: paint.Palette = paint.colors()
     top: float = h - 30
-    paint.rect(5, top, w - 10, 28, paint.BUTTON)
+    paint.rect(5, top, w - 10, 28, look.strip)
     control: float = 25
     type_x: float = max(90, w - 148)
     paint.text("Name", 28, top + 8)
@@ -1289,7 +1308,7 @@ def _layers(context: Any, w: float, h: float) -> None:
         if split + 32 <= y <= top - 28:
             key: str = str(row.key)
             if row.active:
-                paint.rect(5, y, w - 10, 28, (0.12, 0.36, 0.12, 1) if row.kind == "Group" else (0.27, 0.17, 0.23, 1))
+                paint.rect(5, y, w - 10, 28, look.row_group if row.kind == "Group" else look.row_plane)
             if row.selected:
                 _selection_outline(6, y + 1, w - 12, 26)
             left: float = 10 + int(row.depth) * 12
@@ -1320,7 +1339,7 @@ def _layers(context: Any, w: float, h: float) -> None:
                 value: bool = bool(
                     row.visible if operation == "visible" else row.locked if operation == "lock" else row.active
                 )
-                color: paint.Color = paint.TEXT if value else (0.43, 0.43, 0.43, 1)
+                color: paint.Color = look.text if value else look.faint
                 px: float = w - 85 + index * control
                 paint.icon("eye" if operation == "visible" else operation, px, y + 3, 22, color)
                 _CURRENT.append(
@@ -1334,16 +1353,20 @@ def _layers(context: Any, w: float, h: float) -> None:
                 )
         y -= 28
     _LIMITS["layers"] = max(0, len(visible_rows) * 28 - (top - split - 60))
-    paint.rect(5, split + 3, w - 10, 28, paint.BUTTON)
+    paint.rect(5, split + 3, w - 10, 28, look.strip)
     _button("layer_add", "+", 10, split + 4, 30, "layer", ("add", ""), tooltip="Add drawing group")
     _button("layer_group", "G", 46, split + 4, 30, "layer", ("group", ""), tooltip="Group selected")
     _button("layer_ungroup", "-", 82, split + 4, 30, "layer", ("ungroup", _SELECTED_LAYER), tooltip="Ungroup selected")
     hover: tuple[float, float] | None = (_HOVER[1], _HOVER[2]) if _HOVER[0] == _AREA else None
-    _CURRENT.extend(_CHAT.draw(5, 5, w - 10, split - 12, _EDIT, hover))
+    menu: bool = _POPUP is not None and _POPUP.area == _AREA and _POPUP.key.startswith(CHAT_MENU)
+    _CHAT.opened = _POPUP.key[len(CHAT_MENU) :] if _POPUP is not None and menu else ""
+    # Nothing under an open menu lights up.
+    under: bool = menu and hover is not None and _hit(_MENU, *hover)
+    _CURRENT.extend(_CHAT.draw(5, 5, w - 10, split - 12, _EDIT, None if under else hover))
     # The divider between Clayers and the chat drags up and down, like the native editor borders.
     divider: Rect = (0, split - 5, w, 8)
     active: bool = (_DRAG is not None and _DRAG.kind == "divider") or (hover is not None and _hit(divider, *hover))
-    paint.rect(0, split - 2, w, 3, (0.30, 0.42, 0.58, 1) if active else (0.12, 0.12, 0.12, 1))
+    paint.rect(0, split - 2, w, 3, look.active_line if active else look.divider)
     _CURRENT.append(Widget("panel_divider", divider, kind="divider"))
 
 
@@ -1491,12 +1514,12 @@ def _viewport(context: Any, w: float, h: float) -> None:
         y,
         32,
         "popup",
-        [("Light mode", "theme", "light"), ("Dark mode", "theme", "dark")],
-        tooltip="Lighting",
+        [("Light mode", "theme", "light"), ("Dark mode", "theme", "dark"), ("White mode", "theme", "white")],
+        tooltip="Light, dark, or white mode",
     )
     status: str = message() or state.status
     if status:
-        paint.text(status, 155, 14, 12, color=(0.7, 0.72, 0.75, 1), max_width=w - 180)
+        paint.text(status, 155, 14, 12, color=paint.colors().status, max_width=w - 180)
 
 
 POPUP_SLIDER_ROW: float = 58.0
@@ -1533,8 +1556,133 @@ def _popup_keys() -> set[str]:
     return keys
 
 
+def _menu_lines(row: MenuRow, width: float) -> list[str]:
+    """A menu row's second line, wrapped under its label: at most three lines."""
+    if not row.detail:
+        return []
+    lines: list[str] = []
+    start: int
+    end: int
+    for start, end in paint.wrap(row.detail, max(40.0, width - 55), 11.0):
+        lines.append(row.detail[start:end].rstrip())
+    return lines[:3]
+
+
+def _menu_height(row: MenuRow, width: float) -> float:
+    if row.kind == "separator":
+        return 9.0
+    if row.kind == "heading":
+        return 24.0
+    return 32.0 + (1.0 + 15.0 * len(_menu_lines(row, width)) if row.detail else 0.0)
+
+
+def _menu(popup: Popup, w: float, h: float) -> None:
+    """One of the chat's menus: a white card above its button, with sections, ticks, and second lines.
+
+    It shows the chat as it is now, and scrolls when it is taller than the panel.
+    """
+    global _POPUP, _MENU, _MENU_LIMIT
+    popup.rows = _CHAT.menu(popup.key[len(CHAT_MENU) :])
+    if not popup.rows:
+        _POPUP = None
+        return
+    look: paint.Chat = paint.colors().chat
+    width: float = min(MENU_WIDTH, w - 8)
+    heights: list[float] = []
+    row: MenuRow
+    for row in popup.rows:
+        heights.append(_menu_height(row, width))
+    content: float = sum(heights) + 10
+    bottom: float = max(4.0, min(popup.bottom, h - 60))
+    height: float = min(content, h - 6 - bottom)
+    _MENU_LIMIT = max(0.0, content - height)
+    popup.scroll = max(0.0, min(_MENU_LIMIT, popup.scroll))
+    x: float = max(4.0, min(w - width - 4, popup.x - width if popup.right else popup.x))
+    _MENU = (x, bottom, width, height)
+    # A soft shadow under the card, then the card and its hairline.
+    paint.rect(x - 2, bottom - 5, width + 4, height + 6, look.shadow, 14)
+    paint.rect(x - 1, bottom - 2, width + 2, height + 3, look.shadow, 13)
+    paint.rect(x, bottom, width, height, look.surface, 12)
+    paint.ring(x, bottom, width, height, look.line2, 12)
+    _CURRENT.append(Widget("popup_body", _MENU, kind="menu_body"))
+    over: bool = _HOVER[0] == _AREA and _hit((x, bottom + 3, width, height - 6), _HOVER[1], _HOVER[2])
+    held: paint.Clip = paint.clip(x, bottom + 3, width, height - 6)
+    try:
+        cursor: float = bottom + height - 5 + popup.scroll
+        index: int
+        for index, row in enumerate(popup.rows):
+            cursor -= heights[index]
+            if cursor > bottom + height or cursor + heights[index] < bottom:
+                continue
+            if row.kind == "separator":
+                paint.rect(x + 8, cursor + 4, width - 16, 1, look.line)
+                continue
+            if row.kind == "heading":
+                paint.text(row.label, x + 14, paint.baseline(cursor + 4, 14, 11.0), 11.0, look.muted, weight=paint.BOLD)
+                continue
+            spot: Rect = (x + 5, cursor, width - 10, heights[index])
+            usable: bool = row.enabled and bool(row.action)
+            if usable and over and _hit(spot, _HOVER[1], _HOVER[2]):
+                paint.rect(spot[0], spot[1], spot[2], spot[3], look.hover, 8)
+            line: float = cursor + heights[index] - 8 - 16
+            if row.icon:
+                paint.glyph(row.icon, x + 14, line, 16, look.ink2)
+            paint.text(
+                row.label,
+                x + 41,
+                paint.baseline(line, 16, 12.5),
+                12.5,
+                look.ink if row.enabled else look.muted,
+                max_width=width - 55 - (20 if row.checked else 0),
+                weight=paint.BOLD,
+            )
+            if row.checked:
+                paint.glyph("check", x + width - 28, line + 1, 14, look.accent)
+            number: int
+            detail: str
+            for number, detail in enumerate(_menu_lines(row, width)):
+                paint.text(detail, x + 41, paint.baseline(line - 1 - (number + 1) * 15, 15, 11.0), 11.0, look.muted)
+            # Only the part of a row that shows can be used.
+            low: float = max(spot[1], bottom + 3)
+            high: float = min(spot[1] + spot[3], bottom + height - 3)
+            if usable and high - low > 4:
+                _CURRENT.append(
+                    Widget(
+                        "popup_" + str(index), (spot[0], low, spot[2], high - low), row.action, row.payload, kind="menu"
+                    )
+                )
+    finally:
+        paint.unclip(held)
+    if _MENU_LIMIT > 0.0:
+        thumb: float = max(20.0, (height - 12) * height / content)
+        share: float = popup.scroll / _MENU_LIMIT
+        paint.rect(x + width - 5, bottom + 6 + (height - 12 - thumb) * (1.0 - share), 3, thumb, look.scroll, 1.5)
+
+
+def _open_menu(area: int, bounds: Rect, name: str) -> None:
+    """Open one of the chat's menus above its button; the model's menu lines up with the button's right edge."""
+    global _POPUP
+    rows: list[MenuRow] = _CHAT.menu(name)
+    if not rows:
+        return
+    right: bool = name == "model"
+    _POPUP = Popup(
+        area,
+        bounds[0] + bounds[2] + 4 if right else bounds[0] - 4,
+        0.0,
+        [],
+        CHAT_MENU + name,
+        rows=rows,
+        bottom=bounds[1] + bounds[3] + 10,
+        right=right,
+    )
+
+
 def _popup(w: float, h: float) -> None:
     if _POPUP is None or _POPUP.area != _AREA:
+        return
+    if _POPUP.key.startswith(CHAT_MENU):
+        _menu(_POPUP, w, h)
         return
     # Wide enough for the longest item (such as an email address), within the panel.
     width: float = 230 if _POPUP.sliders else 190
@@ -1546,22 +1694,23 @@ def _popup(w: float, h: float) -> None:
     top: float = min(h - 2, _POPUP.top)
     height: float = _popup_height(len(_POPUP.items), len(_POPUP.sliders))
     top = max(height + 2, top)
-    paint.rect(x - 1, top - height - 2, width + 2, height + 3, (0.06, 0.06, 0.06, 1), 4)
-    paint.rect(x, top - height, width, height, (0.16, 0.17, 0.18, 1), 4)
+    look: paint.Palette = paint.colors()
+    paint.rect(x - 1, top - height - 2, width + 2, height + 3, look.popup_border, 4 + look.round)
+    paint.rect(x, top - height, width, height, look.popup, 4 + look.round)
     index: int
     item: MenuItem
     for index, item in enumerate(_POPUP.items):
         y: float = top - 32 - index * 28
         hovered: bool = _HOVER[0] == _AREA and _hit((x + 3, y, width - 6, 28), _HOVER[1], _HOVER[2])
         if hovered:
-            paint.rect(x + 3, y, width - 6, 28, paint.SELECTED, 2)
+            paint.rect(x + 3, y, width - 6, 28, look.popup_hover, 2 + look.round)
         paint.text(item[0], x + 12, y + 8, max_width=width - 20)
         _CURRENT.append(Widget("popup_" + str(index), (x + 3, y, width - 6, 28), item[1], item[2], kind="menu"))
     if not _POPUP.sliders:
         return
     # Sliders below a separator, each with a label, a typed field, and a drag track.
     row_top: float = top - 4 - len(_POPUP.items) * 28 - 6
-    paint.rect(x + 8, row_top + 3, width - 16, 1, (0.30, 0.30, 0.30, 1))
+    paint.rect(x + 8, row_top + 3, width - 16, 1, look.separator)
     slider: PopupSlider
     for slider in _POPUP.sliders:
         _slider(
@@ -1608,15 +1757,16 @@ def _question(w: float, h: float) -> None:
     height: float = 92 + 17 * len(lines)
     x: float = (w - width) / 2
     y: float = max(8.0, (h - height) / 2)
-    paint.rect(0, 0, w, h, (0.0, 0.0, 0.0, 0.35))
-    paint.rect(x - 1, y - 1, width + 2, height + 2, (0.06, 0.06, 0.06, 1), 7)
-    paint.rect(x, y, width, height, (0.18, 0.19, 0.20, 1), 6)
+    look: paint.Palette = paint.colors()
+    paint.rect(0, 0, w, h, look.dim)
+    paint.rect(x - 1, y - 1, width + 2, height + 2, look.popup_border, 7)
+    paint.rect(x, y, width, height, look.dialog, 6)
     paint.text(_QUESTION.title, x + 16, y + height - 28, 14, max_width=width - 32)
     row: float = y + height - 52
     start: int
     end: int
     for start, end in lines:
-        paint.text(_QUESTION.message[start:end], x + 16, row, 12, color=paint.MUTED)
+        paint.text(_QUESTION.message[start:end], x + 16, row, 12, color=paint.colors().muted)
         row -= 17
     half: float = (width - 40) / 2
     # Yes is the answer Enter gives, so it is the highlighted one.
@@ -1697,9 +1847,11 @@ def _draw() -> None:
                 tw: float = min(w - 12, paint.measure(widget.tooltip, 12) + 14)
                 tx: float = min(w - tw - 5, max(5, _HOVER[1] + 10))
                 ty: float = max(5, _HOVER[2] - 32)
-                paint.rect(tx, ty, tw, 25, (0.07, 0.07, 0.07, 0.98), 3)
-                paint.text(widget.tooltip, tx + 7, ty + 7, 12, max_width=tw - 14)
+                look: paint.Palette = paint.colors()
+                paint.rect(tx, ty, tw, 25, look.tooltip, 3 + look.round)
+                paint.text(widget.tooltip, tx + 7, ty + 7, 12, color=look.tooltip_text, max_width=tw - 14)
     finally:
+        paint.end_clips()
         gpu.matrix.pop()
         gpu.state.blend_set("NONE")
 
@@ -1711,13 +1863,17 @@ def _number(widget: Widget, value: float) -> None:
         _emit(widget.action, payload)
 
 
-def _send_chat() -> None:
+def _send_chat() -> bool:
+    """Send what is in the chat box with what is attached. False, and the text stays, when it cannot go now."""
     from .. import agent
 
-    message: str = _CHAT.take_draft().strip()
+    if not agent.provider() or agent.session().status != "idle":
+        return False
     # Files and context can go on their own.
-    if message or agent.session().attachments:
-        _emit("agent", ("send", message))
+    if not _CHAT.draft.strip() and not agent.session().attachments:
+        return False
+    _emit("agent", ("send", _CHAT.take_draft().strip()))
+    return True
 
 
 def _open_popup(area: int, bounds: Rect, entries: list[object], key: str) -> None:
@@ -1731,21 +1887,30 @@ def _open_popup(area: int, bounds: Rect, entries: list[object], key: str) -> Non
     _POPUP = Popup(area, bounds[0], below if below - menu_height >= 2 else above, items, key, sliders)
 
 
-def _chat_command(payload: object, area: int) -> None:
-    """Chat actions handled by the panel itself: tool details, example prompts, sending, and the context menu."""
+def _chat_command(context: Any, widget: Widget, area: int) -> None:
+    """Chat actions handled by the panel itself: sending, its menus, folding steps, copying, rating, and links."""
+    payload: object = widget.payload
     if not isinstance(payload, tuple) or not payload:
         return
     command: object = payload[0]
-    argument: object = payload[1] if len(payload) > 1 else None
-    if command == "toggle" and isinstance(argument, int):
-        _CHAT.toggle(argument)
-    elif command == "example" and isinstance(argument, str):
-        _CHAT.draft = argument
-    elif command == "send":
+    first: object = payload[1] if len(payload) > 1 else None
+    second: object = payload[2] if len(payload) > 2 else None
+    if command == "send":
         _send_chat()
-    elif command == "context_menu":
-        # The + menu's Add context opens its own menu in the same place.
-        _open_popup(area, _CHAT.add_bounds, list(_CHAT.context_menu()), "chat_context")
+    elif command == "menu" and isinstance(first, str):
+        _open_menu(area, widget.bounds, first)
+    elif command == "fold" and isinstance(first, str):
+        _CHAT.fold(first, second is True)
+    elif command == "copy" and isinstance(first, str) and isinstance(second, str):
+        context.window_manager.clipboard = second
+        _CHAT.copied(first)
+    elif command == "rate" and isinstance(first, str) and isinstance(second, str):
+        _CHAT.rate(first, second)
+    elif command == "ask" and isinstance(first, int):
+        _CHAT.show_ask(first)
+    elif command == "link" and isinstance(first, str) and first.startswith(("https://", "http://")):
+        # A link in a reply opens in the browser.
+        bpy.ops.wm.url_open(url=first)
 
 
 def _commit() -> None:
@@ -1796,13 +1961,20 @@ def _editing(context: Any, event: Any) -> bool:
             _CHAT.draft = _EDIT.text
         else:
             _CHAT.draft = _EDIT.text
-            _send_chat()
-            _EDIT.text = ""
-            _EDIT.caret = 0
-            _EDIT.selected = False
+            # While the assistant is busy the message stays in the box.
+            if _send_chat():
+                _EDIT.text = ""
+                _EDIT.caret = 0
+                _EDIT.selected = False
         layout.redraw()
         return True
-    if chatting and event.type in ("TAB", "UP_ARROW", "DOWN_ARROW"):
+    if chatting and event.type in ("UP_ARROW", "DOWN_ARROW"):
+        # The caret moves between the lines of a long message.
+        _EDIT.caret = _CHAT.caret_moved(_EDIT.text, _EDIT.caret, -1 if event.type == "UP_ARROW" else 1)
+        _EDIT.selected = False
+        layout.redraw()
+        return True
+    if chatting and event.type == "TAB":
         return True
     if event.type in ("RET", "NUMPAD_ENTER", "TAB"):
         _commit()
@@ -1972,7 +2144,10 @@ def handle_event(context: Any, event: Any) -> bool:
                 menus.rename(widget.action, key, widget.tooltip)
                 return True
     if event.type in ("WHEELUPMOUSE", "WHEELDOWNMOUSE") and panel:
-        if name == "layers" and _hit(_CHAT.bounds, x, y):
+        if _POPUP is not None and _POPUP.area == pointer and _POPUP.key.startswith(CHAT_MENU) and _hit(_MENU, x, y):
+            # A menu taller than the panel scrolls.
+            _POPUP.scroll = max(0.0, min(_MENU_LIMIT, _POPUP.scroll + (-42 if event.type == "WHEELUPMOUSE" else 42)))
+        elif name == "layers" and _hit(_CHAT.bounds, x, y):
             # The chat scrolls back through older messages.
             _CHAT.scroll(42 if event.type == "WHEELUPMOUSE" else -42)
         else:
@@ -1987,8 +2162,19 @@ def handle_event(context: Any, event: Any) -> bool:
             _commit()
         # A dropdown's own sliders and fields keep it open; any other click closes it.
         if _POPUP is not None and (widget is None or widget.key not in _popup_keys()):
+            if widget is not None and widget.kind == "menu_body":
+                # A click on a menu's heading, or on a row that is off, does nothing.
+                return True
+            # A click on another of the chat's menu buttons goes straight to that menu.
+            switching: bool = (
+                widget is not None
+                and _POPUP.key.startswith(CHAT_MENU)
+                and widget.key.startswith(CHAT_MENU)
+                and widget.key != _POPUP.key
+                and bool(widget.action)
+            )
             _POPUP = None
-            if widget is None or widget.kind != "menu":
+            if widget is None or (widget.kind != "menu" and not switching):
                 layout.redraw(context)
                 return True
         if widget is not None:
@@ -1996,9 +2182,10 @@ def handle_event(context: Any, event: Any) -> bool:
                 initial: str = str(widget.payload) if widget.kind == "hex" else f"{widget.value:.9g}"
                 _EDIT = Edit(widget, initial, len(initial))
             elif widget.kind == "chat":
-                _EDIT = Edit(widget, _CHAT.draft, len(_CHAT.draft), selected=False)
+                # The caret goes where the click was.
+                _EDIT = Edit(widget, _CHAT.draft, _CHAT.caret_at(_CHAT.draft, x, y), selected=False)
             elif widget.action == "chat":
-                _chat_command(widget.payload, pointer)
+                _chat_command(context, widget, pointer)
             elif widget.kind == "divider":
                 _DRAG = widget
                 _DRAG_ORIGIN_Y = region.y / scale

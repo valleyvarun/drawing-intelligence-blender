@@ -59,7 +59,10 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(
             definition["description"], "Draw a sample stroke.\n\nIt shows how docstrings become tool descriptions."
         )
-        self.assertEqual(definition["annotations"], {"readOnlyHint": False, "destructiveHint": False})
+        # A tool that draws changes the drawing and nothing beyond the app.
+        self.assertEqual(
+            definition["annotations"], {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+        )
         schema: JsonObject = cast(JsonObject, definition["inputSchema"])
         self.assertEqual(schema["required"], ["points"])
         properties: dict[str, JsonObject] = cast(dict[str, JsonObject], schema["properties"])
@@ -107,6 +110,9 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(self.registry.call("look", {"name": "Cube"}), "looked at Cube")
         self.assertEqual(getattr(self.registry.get("look"), "definition")()["annotations"]["readOnlyHint"], True)
         self.assertEqual(getattr(self.registry.get("run"), "definition")()["annotations"]["destructiveHint"], True)
+        # Only a tool that runs code (and so asks first) can reach beyond the app.
+        self.assertEqual(getattr(self.registry.get("run"), "definition")()["annotations"]["openWorldHint"], True)
+        self.assertEqual(getattr(self.registry.get("look"), "definition")()["annotations"]["openWorldHint"], False)
         names: list[str] = []
         entry: object
         for entry in self.registry.tools():

@@ -247,6 +247,7 @@ class StrokeUpdateTests(unittest.TestCase):
             "core.state",
             "tools",
             "tools.canvas",
+            "tools.glue_gun",
             "tools.live_pipe",
             "tools.mesh_arrays",
             "tools.preview",
@@ -255,6 +256,8 @@ class StrokeUpdateTests(unittest.TestCase):
             modules["_stroke_test." + name] = ModuleType("_stroke_test." + name)
         for name in ("LivePipe", "upload_mesh"):
             setattr(modules["_stroke_test.tools.live_pipe"], name, MagicMock())
+        for name in ("GlueGun", "Placed", "Trace"):
+            setattr(modules["_stroke_test.tools.glue_gun"], name, MagicMock())
         for name in ("MeshArrays", "mesh_arrays", "pipe_arrays"):
             setattr(modules["_stroke_test.tools.mesh_arrays"], name, MagicMock())
         state: ModuleType = modules["_stroke_test.core.state"]
@@ -269,6 +272,7 @@ class StrokeUpdateTests(unittest.TestCase):
         setattr(blender, "Vector", MagicMock())
         setattr(blender, "bpy", MagicMock())
         setattr(modules["_stroke_test.tools"], "canvas", modules["_stroke_test.tools.canvas"])
+        setattr(modules["_stroke_test.tools"], "glue_gun", modules["_stroke_test.tools.glue_gun"])
         setattr(modules["_stroke_test.tools"], "layers", MagicMock())
         setattr(modules["_stroke_test.tools.canvas"], "Hit", MagicMock())
         setattr(modules["_stroke_test.tools.canvas"], "place_cursor", MagicMock())
